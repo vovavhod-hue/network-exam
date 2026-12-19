@@ -141,8 +141,192 @@
     authTab: 'login',
     authError: '',
     adminSearch: '',
-    adminExpandedKey: null
+    adminExpandedKey: null,
+    fbFilter: 'all',
+    fbModalOpen: false,
+    fbDraftCat: 'question',
+    fbDraftMsg: ''
   };
+
+  const FB_CAT_LABELS = {
+    bug: 'Ошибка / баг',
+    idea: 'Идея',
+    question: 'Вопрос',
+    other: 'Другое'
+  };
+
+  const FB_STATUS_LABELS = {
+    open: { label: 'Ожидает ответа', cls: 'amber' },
+    answered: { label: 'Есть ответ', cls: 'green' },
+    closed: { label: 'Закрыто', cls: '' }
+  };
+
+  function updateFeedbackBadges() {
+    const repBadge = $('#badgeFeedbackReply');
+    if (repBadge && Store.getUnreadUserRepliesCount) {
+      const n = Store.isAuthenticated() ? Store.getUnreadUserRepliesCount() : 0;
+      repBadge.hidden = n <= 0;
+      repBadge.textContent = String(n);
+    }
+    const openBadge = $('#badgeFeedbackOpen');
+    if (openBadge && Store.getUnreadAdminFeedbackCount) {
+      const n = Store.isAdmin() ? Store.getUnreadAdminFeedbackCount() : 0;
+      openBadge.hidden = n <= 0;
+      openBadge.textContent = String(n);
+    }
+  }
+
+  function renderMyFeedbackListHtml() {
+    const items = Store.getMyFeedback ? Store.getMyFeedback() : [];
+    const loading = Store.isMyFeedbackLoading ? Store.isMyFeedbackLoading() : false;
+    const err = Store.getMyFeedbackError ? Store.getMyFeedbackError() : '';
+    if (!items.length) {
+      if (loading) return '<div class="text-sm text-soft">Загрузка ваших обращений…</div>';
+      if (err) return `<div class="result-box bad">${esc(err)}</div>`;
+      return '<div class="text-sm text-soft">Вы пока не отправляли сообщений администратору.</div>';
+    }
+    return `
+      <div class="fb-list">
+        ${items.map(m => {
+          const st = FB_STATUS_LABELS[m.status] || FB_STATUS_LABELS.open;
+          return `
+            <div class="fb-item status-${esc(m.status)}">
+              <div class="fb-item-head">
+                <div class="row-wrap" style="gap:6px">
+                  <span class="chip blue">${esc(FB_CAT_LABELS[m.category] || 'Другое')}</span>
+                  <span class="chip ${st.cls}">${esc(st.label)}</span>
+                </div>
+                <span class="text-sm text-soft">${esc(fmtDate(m.createdAt))}</span>
+              </div>
+              <div class="fb-msg-text">${esc(m.message)}</div>
+              ${m.adminReply ? `
+                <div class="fb-reply-box">
+                  <strong>Ответ администратора · ${esc(fmtDate(m.repliedAt))}</strong>
+                  <div>${esc(m.adminReply)}</div>
+                </div>
+              ` : ''}
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  function closeFeedbackModal() {
+    ui.fbModalOpen = false;
+    const modal = $('#feedbackModal');
+    if (modal) {
+      modal.hidden = true;
+      modal.innerHTML = '';
+    }
+  }
+
+  function openFeedbackModal() {
+    if (!Store.isAuthenticated()) {
+      toast('Сначала войдите в профиль');
+      return;
+    }
+    ui.fbModalOpen = true;
+    const modal = $('#feedbackModal');
+    if (!modal) return;
+    modal.hidden = false;
+    modal.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="fbModalTitle">
+        <div class="modal-head">
+          <div>
+            <h3 id="fbModalTitle">Обратная связь с администратором</h3>
+            <p>Сообщите об ошибке, предложите идею или задайте вопрос — ответ появится прямо здесь</p>
+          </div>
+          <button class="icon-btn" type="button" id="fbCloseBtn" aria-label="Закрыть">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <form id="fbSendForm" class="stack-12">
+            <div class="field">
+              <label for="fbCategory">Тема обращения</label>
+              <select id="fbCategory" class="select">
+                <option value="question" ${ui.fbDraftCat === 'question' ? 'selected' : ''}>Вопрос</option>
+                <option value="bug" ${ui.fbDraftCat === 'bug' ? 'selected' : ''}>Ошибка / баг на сайте</option>
+                <option value="idea" ${ui.fbDraftCat === 'idea' ? 'selected' : ''}>Идея / предложение</option>
+                <option value="other" ${ui.fbDraftCat === 'other' ? 'selected' : ''}>Другое</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="row-wrap" style="justify-content:space-between">
+                <label for="fbMessage">Сообщение</label>
+                <span class="text-sm text-soft mono" id="fbCharCount">${ui.fbDraftMsg.length}/2000</span>
+              </div>
+              <textarea id="fbMessage" class="textarea" maxlength="2000" placeholder="Опишите вопрос, проблему или пожелание..." required>${esc(ui.fbDraftMsg)}</textarea>
+            </div>
+            <div class="row-wrap" style="justify-content:flex-end">
+              <button type="button" class="btn btn-sm" id="fbCancelBtn">Отмена</button>
+              <button type="submit" class="btn btn-primary btn-sm" id="fbSubmitBtn">Отправить сообщение</button>
+            </div>
+          </form>
+
+          <div class="fb-divider">
+            <div class="row-wrap mb-12" style="justify-content:space-between">
+              <strong style="font-size:14px">Мои обращения</strong>
+              <button type="button" class="btn btn-sm" id="fbRefreshMineBtn">Обновить</button>
+            </div>
+            <div id="fbMineWrap">${renderMyFeedbackListHtml()}</div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $('#fbCloseBtn').onclick = closeFeedbackModal;
+    $('#fbCancelBtn').onclick = closeFeedbackModal;
+    modal.onclick = e => { if (e.target === modal) closeFeedbackModal(); };
+    $('#fbCategory').onchange = e => { ui.fbDraftCat = e.target.value; };
+    $('#fbMessage').oninput = e => {
+      ui.fbDraftMsg = e.target.value;
+      const cnt = $('#fbCharCount');
+      if (cnt) cnt.textContent = `${ui.fbDraftMsg.length}/2000`;
+    };
+    $('#fbRefreshMineBtn').onclick = async () => {
+      const btn = $('#fbRefreshMineBtn');
+      btn.disabled = true;
+      btn.textContent = 'Обновляем…';
+      try {
+        await Store.refreshMyFeedback();
+        Store.markUserRepliesSeen();
+      } catch (err) {
+        toast(err && err.message ? err.message : 'Ошибка обновления', 4500);
+      }
+      if (ui.fbModalOpen) {
+        const wrap = $('#fbMineWrap');
+        if (wrap) wrap.innerHTML = renderMyFeedbackListHtml();
+        const b2 = $('#fbRefreshMineBtn');
+        if (b2) { b2.disabled = false; b2.textContent = 'Обновить'; }
+      }
+    };
+    $('#fbSendForm').onsubmit = async e => {
+      e.preventDefault();
+      const btn = $('#fbSubmitBtn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Отправляем…'; }
+      const res = await Store.sendFeedback($('#fbCategory').value, $('#fbMessage').value);
+      if (btn) { btn.disabled = false; btn.textContent = 'Отправить сообщение'; }
+      if (!res.ok) { toast(res.error, 4500); return; }
+      ui.fbDraftMsg = '';
+      $('#fbMessage').value = '';
+      $('#fbCharCount').textContent = '0/2000';
+      const wrap = $('#fbMineWrap');
+      if (wrap) wrap.innerHTML = renderMyFeedbackListHtml();
+      toast('Сообщение отправлено администратору!');
+    };
+
+    Store.refreshMyFeedback()
+      .then(() => {
+        Store.markUserRepliesSeen();
+        if (ui.fbModalOpen) {
+          const wrap = $('#fbMineWrap');
+          if (wrap) wrap.innerHTML = renderMyFeedbackListHtml();
+        }
+      })
+      .catch(() => {});
+  }
 
   function fmtDate(ts) {
     if (!ts) return '—';
@@ -165,6 +349,9 @@
     ui.exam = null;
     ui.adminExpandedKey = null;
     ui.adminSearch = '';
+    ui.fbFilter = 'all';
+    ui.fbDraftMsg = '';
+    closeFeedbackModal();
     initCliLab('cli-ssh');
     rebuildFcList(false);
   }
@@ -217,6 +404,7 @@
     }
     $('#badgePractical').textContent = `${r.practicalSolved}/${r.totalPractical}`;
     $('#badgeCli').textContent = `${r.cliSolved}/${r.totalCli}`;
+    updateFeedbackBadges();
   }
 
   function stopExamTimer() {
@@ -308,6 +496,11 @@
       Store.adminRefreshUsers()
         .then(() => { if (currentView === 'admin') render(); })
         .catch(() => { if (currentView === 'admin') render(); });
+      if (Store.adminRefreshFeedback) {
+        Store.adminRefreshFeedback()
+          .then(() => { if (currentView === 'admin') render(); })
+          .catch(() => {});
+      }
     }
     if (view === 'leaderboard' && Store.refreshLeaderboard) {
       Store.refreshLeaderboard()
@@ -2225,22 +2418,36 @@
           </div>
         </div>
 
+        <div class="card">
+          <h3 class="card-title mb-12">Успеваемость по модулям</h3>
+          <div class="stack-12">
+            ${modStats.map(ms => `
+              <div class="module-bar-row">
+                <div class="module-bar-head">
+                  <span><b>${esc(ms.name)}</b></span>
+                  <span class="mono">${ms.avg}% (${ms.cov}/${ms.total})</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill ${ms.avg >= 75 ? 'good' : ms.avg >= 45 ? 'mid' : ms.avg > 0 ? 'low' : ''}" style="width:${ms.avg}%"></div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+
         <div class="grid-2">
           <div class="card">
-            <h3 class="card-title mb-12">Успеваемость по модулям</h3>
-            <div class="stack-12">
-              ${modStats.map(ms => `
-                <div class="module-bar-row">
-                  <div class="module-bar-head">
-                    <span><b>${esc(ms.name)}</b></span>
-                    <span class="mono">${ms.avg}% (${ms.cov}/${ms.total})</span>
-                  </div>
-                  <div class="progress-track">
-                    <div class="progress-fill ${ms.avg >= 75 ? 'good' : ms.avg >= 45 ? 'mid' : ms.avg > 0 ? 'low' : ''}" style="width:${ms.avg}%"></div>
-                  </div>
-                </div>
-              `).join('')}
-            </div>
+            <h3 class="card-title mb-12">Смена никнейма</h3>
+            <form id="changeNickForm" class="stack-12">
+              <div class="field">
+                <label for="cnNewName">Новый никнейм</label>
+                <input id="cnNewName" type="text" class="input" maxlength="32" value="${esc(u.displayName)}" placeholder="От 2 до 32 символов, без мата" required />
+              </div>
+              <div class="text-sm text-soft">После смены ника вход в аккаунт будет по <b>новому</b> имени с тем же паролем. Рейтинг и статистика сохранятся.</div>
+              <div class="row-wrap">
+                <button type="submit" id="cnSubmitBtn" class="btn btn-primary btn-sm">Сохранить ник</button>
+              </div>
+            </form>
           </div>
 
           <div class="card">
@@ -2271,7 +2478,7 @@
           <div class="card-header">
             <div>
               <h3 class="card-title">История экзаменационных билетов (2 + 1)</h3>
-              <p class="card-subtitle">Все сохранённые попытки для профиля «${esc(u.displayName)}»</p>
+              <p class="card-subtitle">Все сохранённые попытки для профиля «${esc(shownName)}»</p>
             </div>
             <div class="row-wrap">
               <button class="btn btn-sm" id="profExportBtn">Экспорт JSON</button>
@@ -2297,6 +2504,20 @@
 
     if ($('#profGoAdmin')) $('#profGoAdmin').onclick = () => navigate('admin');
     $('#profLogoutBtn').onclick = handleLogout;
+    if ($('#changeNickForm')) {
+      $('#changeNickForm').onsubmit = async e => {
+        e.preventDefault();
+        const btn = $('#cnSubmitBtn');
+        const nextName = $('#cnNewName').value;
+        if (btn) { btn.disabled = true; btn.textContent = 'Сохраняем…'; }
+        const res = await Store.changeNickname(nextName);
+        if (btn) { btn.disabled = false; btn.textContent = 'Сохранить ник'; }
+        if (!res.ok) { toast(res.error, 4500); return; }
+        syncSidebarUser();
+        toast(`Никнейм обновлён: ${safeDisplayName(res.user.displayName)}`);
+        render();
+      };
+    }
     $('#changePassForm').onsubmit = async e => {
       e.preventDefault();
       const submitBtn = e.target.querySelector('button[type="submit"]');
@@ -2501,6 +2722,11 @@
     const bestReady = allUsers.length ? Math.max(...allUsers.map(u => u.readiness.overall)) : 0;
 
     const expanded = ui.adminExpandedKey ? allUsers.find(u => u.key === ui.adminExpandedKey) : null;
+    const fbAll = Store.adminGetFeedback ? Store.adminGetFeedback() : [];
+    const fbOpenCount = fbAll.filter(m => m.status === 'open').length;
+    const fbLoading = Store.isAdminFeedbackLoading ? Store.isAdminFeedbackLoading() : false;
+    const fbErr = Store.getAdminFeedbackError ? Store.getAdminFeedbackError() : '';
+    const fbFiltered = ui.fbFilter === 'all' ? fbAll : fbAll.filter(m => m.status === ui.fbFilter);
 
     root.innerHTML = `
       <div class="stack-16">
@@ -2613,6 +2839,64 @@
         </div>
 
         <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Обратная связь от пользователей (${fbAll.length}${fbOpenCount ? ` · новых: ${fbOpenCount}` : ''})</h3>
+              <p class="card-subtitle">Вопросы, баги и предложения, отправленные через кнопку «Обратная связь»</p>
+            </div>
+            <div class="row-wrap">
+              <button class="btn btn-sm" id="admFbRefreshBtn" ${fbLoading ? 'disabled' : ''}>${fbLoading ? 'Обновляем…' : 'Обновить обращения'}</button>
+            </div>
+          </div>
+
+          <div class="chip-row mb-12" style="display:flex; flex-wrap:wrap; gap:6px">
+            <button type="button" class="btn btn-sm ${ui.fbFilter === 'all' ? 'btn-primary' : ''}" data-fb-filter="all">Все (${fbAll.length})</button>
+            <button type="button" class="btn btn-sm ${ui.fbFilter === 'open' ? 'btn-primary' : ''}" data-fb-filter="open">Новые (${fbOpenCount})</button>
+            <button type="button" class="btn btn-sm ${ui.fbFilter === 'answered' ? 'btn-primary' : ''}" data-fb-filter="answered">Отвечено (${fbAll.filter(m => m.status === 'answered').length})</button>
+            <button type="button" class="btn btn-sm ${ui.fbFilter === 'closed' ? 'btn-primary' : ''}" data-fb-filter="closed">Закрыто (${fbAll.filter(m => m.status === 'closed').length})</button>
+          </div>
+
+          ${fbErr ? `<div class="result-box bad mb-12">${esc(fbErr)}</div>` : ''}
+
+          ${fbFiltered.length ? `
+            <div class="fb-list">
+              ${fbFiltered.map(m => {
+                const st = FB_STATUS_LABELS[m.status] || FB_STATUS_LABELS.open;
+                return `
+                  <div class="fb-item status-${esc(m.status)}">
+                    <div class="fb-item-head">
+                      <div class="row-wrap" style="gap:6px">
+                        <b>${esc(m.senderName)}</b>
+                        <span class="chip blue">${esc(FB_CAT_LABELS[m.category] || 'Другое')}</span>
+                        <span class="chip ${st.cls}">${esc(st.label)}</span>
+                      </div>
+                      <span class="text-sm text-soft">${esc(fmtDate(m.createdAt))}</span>
+                    </div>
+                    <div class="fb-msg-text">${esc(m.message)}</div>
+                    ${m.adminReply ? `
+                      <div class="fb-reply-box">
+                        <strong>Ваш ответ · ${esc(fmtDate(m.repliedAt))}</strong>
+                        <div>${esc(m.adminReply)}</div>
+                      </div>
+                    ` : ''}
+                    <form class="fb-admin-reply-form" data-fb-reply-form="${esc(m.id)}">
+                      <textarea class="textarea" style="min-height:60px" maxlength="2000" placeholder="${m.adminReply ? 'Изменить ответ…' : 'Написать ответ пользователю…'}" data-fb-reply-input="${esc(m.id)}">${esc(m.adminReply)}</textarea>
+                      <div class="row-wrap" style="justify-content:space-between">
+                        <div class="row-wrap" style="gap:6px">
+                          <button type="submit" class="btn btn-primary btn-sm">Ответить</button>
+                          <button type="button" class="btn btn-sm" data-fb-toggle="${esc(m.id)}" data-fb-next="${m.status === 'closed' ? 'open' : 'closed'}">${m.status === 'closed' ? 'Открыть снова' : 'Закрыть'}</button>
+                        </div>
+                        <button type="button" class="btn btn-sm btn-danger" data-fb-del="${esc(m.id)}">Удалить</button>
+                      </div>
+                    </form>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : `<div class="empty-state">${fbLoading ? 'Загрузка обращений…' : (fbAll.length ? 'В этой вкладке пока нет обращений.' : 'Обращений пока нет.')}</div>`}
+        </div>
+
+        <div class="card">
           <h3 class="card-title mb-12">Создать нового пользователя</h3>
           <form id="admCreateForm" class="row-wrap" style="align-items:flex-end">
             <div class="field" style="flex:1; min-width:180px">
@@ -2697,6 +2981,56 @@
       e.target.reset();
       render();
     };
+
+    if ($('#admFbRefreshBtn')) {
+      $('#admFbRefreshBtn').onclick = async () => {
+        try {
+          await Store.adminRefreshFeedback();
+          toast('Обращения обновлены');
+        } catch (err) {
+          toast(err && err.message ? err.message : 'Ошибка обновления', 4500);
+        }
+        if (currentView === 'admin') render();
+      };
+    }
+    $$('[data-fb-filter]', root).forEach(b => b.onclick = () => {
+      ui.fbFilter = b.dataset.fbFilter;
+      render();
+    });
+    $$('[data-fb-reply-form]', root).forEach(form => form.onsubmit = async e => {
+      e.preventDefault();
+      const id = form.dataset.fbReplyForm;
+      const inp = form.querySelector(`[data-fb-reply-input="${id}"]`);
+      const text = inp ? inp.value.trim() : '';
+      if (!text) { toast('Введите текст ответа'); return; }
+      const btn = form.querySelector('button[type="submit"]');
+      if (btn) { btn.disabled = true; btn.textContent = 'Сохраняем…'; }
+      const res = await Store.adminUpdateFeedback(id, { adminReply: text, status: 'answered' });
+      if (btn) { btn.disabled = false; btn.textContent = 'Ответить'; }
+      if (!res.ok) { toast(res.error, 4500); return; }
+      toast('Ответ отправлен пользователю!');
+      render();
+    });
+    $$('[data-fb-toggle]', root).forEach(b => b.onclick = async () => {
+      const id = b.dataset.fbToggle;
+      const next = b.dataset.fbNext;
+      const res = await Store.adminUpdateFeedback(id, { status: next });
+      if (!res.ok) toast(res.error, 4500);
+      else {
+        toast(next === 'closed' ? 'Обращение закрыто' : 'Обращение открыто снова');
+        render();
+      }
+    });
+    $$('[data-fb-del]', root).forEach(b => b.onclick = async () => {
+      const id = b.dataset.fbDel;
+      if (!confirm('Удалить это обращение?')) return;
+      const res = await Store.adminDeleteFeedback(id);
+      if (!res.ok) toast(res.error, 4500);
+      else {
+        toast('Обращение удалено');
+        render();
+      }
+    });
   }
 
   async function handleLogout() {
@@ -2723,6 +3057,15 @@
     if (Store.onLeaderboardChange) {
       Store.onLeaderboardChange(() => {
         if (currentView === 'leaderboard') render();
+      });
+    }
+    if (Store.onFeedbackChange) {
+      Store.onFeedbackChange(() => {
+        updateFeedbackBadges();
+        if (ui.fbModalOpen) {
+          const wrap = $('#fbMineWrap');
+          if (wrap) wrap.innerHTML = renderMyFeedbackListHtml();
+        }
       });
     }
     if (Store.onHydrate) {
@@ -2753,6 +3096,7 @@
     }
 
     $$('.nav-item').forEach(btn => btn.onclick = () => navigate(btn.dataset.view));
+    if ($('#feedbackOpenBtn')) $('#feedbackOpenBtn').onclick = openFeedbackModal;
     $('#quickDiagnosticBtn').onclick = () => navigate('exam');
     $('#suOpenProfile').onclick = () => navigate('profile');
     $('#logoutBtn').onclick = handleLogout;
@@ -2788,8 +3132,12 @@
       e.target.value = '';
     };
 
-    // Keyboard shortcuts for flashcards & quiz
+    // Keyboard shortcuts for modal, flashcards & quiz
     document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && ui.fbModalOpen) {
+        closeFeedbackModal();
+        return;
+      }
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
       if (currentView === 'flashcards' && ui.fcList.length) {
         const card = ui.fcList[ui.fcIndex];

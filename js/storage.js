@@ -333,6 +333,12 @@
   let leaderboardPromise = null;
   let leaderboardLoading = false;
   let leaderboardError = '';
+  let feedbackMineCache = [];
+  let feedbackMineLoading = false;
+  let feedbackMineError = '';
+  let feedbackAdminCache = [];
+  let feedbackAdminLoading = false;
+  let feedbackAdminError = '';
   let authEpoch = 0;
   let syncTimer = null;
   let syncInFlight = false;
@@ -342,6 +348,7 @@
   let hydrateListeners = [];
   let adminListeners = [];
   let leaderboardListeners = [];
+  let feedbackListeners = [];
 
   function notifyAdmin() {
     adminListeners.forEach(fn => { try { fn(adminUsersCache.slice(), adminLoading, adminError); } catch (e) {} });
@@ -349,6 +356,10 @@
 
   function notifyLeaderboard() {
     leaderboardListeners.forEach(fn => { try { fn(leaderboardCache.slice(), leaderboardLoading, leaderboardError); } catch (e) {} });
+  }
+
+  function notifyFeedback() {
+    feedbackListeners.forEach(fn => { try { fn(); } catch (e) {} });
   }
 
   if (sb && sb.auth && sb.auth.onAuthStateChange) {
@@ -568,12 +579,17 @@
       data
     };
 
-    // Список всех пользователей для админа подгружаем в фоне — НЕ блокируем вход!
+    // Список всех пользователей и обращений для админа подгружаем в фоне — НЕ блокируем вход!
     if (currentUser.role === 'admin') {
-      setTimeout(() => { adminRefreshUsers().catch(() => {}); }, 0);
+      setTimeout(() => {
+        adminRefreshUsers().catch(() => {});
+        adminRefreshFeedback().catch(() => {});
+      }, 0);
     } else {
       adminUsersCache = [];
+      feedbackAdminCache = [];
     }
+    setTimeout(() => { refreshMyFeedback().catch(() => {}); }, 250);
     return currentUser;
   }
 
@@ -874,6 +890,12 @@
     leaderboardPromise = null;
     leaderboardLoading = false;
     leaderboardError = '';
+    feedbackMineCache = [];
+    feedbackMineLoading = false;
+    feedbackMineError = '';
+    feedbackAdminCache = [];
+    feedbackAdminLoading = false;
+    feedbackAdminError = '';
     if (sb) {
       // Локальный выход с ограничением по времени + гарантированная очистка токена
       try { await Promise.race([sb.auth.signOut({ scope: 'local' }), sleep(1200)]); } catch (e) {}
@@ -893,6 +915,279 @@
 
     const { error } = await sb.auth.updateUser({ password: newPass });
     if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  }
+
+  async function changeNickname(newName) {
+    if (!sb || !currentUser) return { ok: false, error: 'Нет активного профиля.' };
+    const displayName = String(newName || '').trim().replace(/\s+/g, ' ');
+    if (displayName.length < 2 || displayName.length > 32) {
+      return { ok: false, error: 'Имя должно быть от 2 до 32 символов.' };
+    }
+    if (isBadNickname(displayName)) {
+      return { ok: false, error: 'Недопустимое имя пользователя — уберите нецензурные выражения.' };
+    }
+    let res;
+    try {
+      res = await restFetch('rpc/change_my_nickname', {
+        method: 'POST',
+        body: JSON.stringify({ new_name: displayName })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут смены никнейма.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) {
+      return { ok: false, error: parseRestError(res, 'Не удалось сменить никнейм') };
+    }
+    const body = tryParseJson(res.text) || {};
+    const nextKey = body.username_key || normUserKey(displayName);
+    const nextDisplay = body.display_name || displayName;
+    currentUser.key = nextKey;
+    currentUser.displayName = nextDisplay;
+
+    // Обновляем локальный кэш сессии, чтобы отображение было консистентным до следующего refresh
+    try {
+      const rawSess = localStorage.getItem(SUPABASE_AUTH_STORAGE_KEY);
+      if (rawSess) {
+        const parsed = JSON.parse(rawSess);
+        if (parsed && parsed.user) {
+          parsed.user.email = usernameToEmail(nextKey);
+          parsed.user.user_metadata = Object.assign({}, parsed.user.user_metadata || {}, { display_name: nextDisplay });
+          localStorage.setItem(SUPABASE_AUTH_STORAGE_KEY, JSON.stringify(parsed));
+        }
+      }
+    } catch (e) {}
+
+    // Обновляем кэши лидерборда и админки
+    leaderboardCache = leaderboardCache.map(r => r.isMe ? Object.assign({}, r, { displayName: nextDisplay }) : r);
+    adminUsersCache = adminUsersCache.map(u => u.id === currentUser.id ? Object.assign({}, u, { key: nextKey, displayName: nextDisplay }) : u);
+    notifyLeaderboard();
+    notifyAdmin();
+    return { ok: true, user: currentUser };
+  }
+
+  // ===== Feedback API (user -> admin messages + admin replies) =====
+  function fbSeenStorageKey() {
+    return currentUser ? `net_exam_fb_seen_${currentUser.id}` : '';
+  }
+
+  function getFeedbackSeenTs() {
+    const k = fbSeenStorageKey();
+    if (!k) return 0;
+    try { return Number(localStorage.getItem(k) || 0) || 0; } catch (e) { return 0; }
+  }
+
+  function markUserRepliesSeen() {
+    const k = fbSeenStorageKey();
+    if (!k) return;
+    let maxTs = getFeedbackSeenTs();
+    feedbackMineCache.forEach(m => {
+      if (m.repliedAt) {
+        const ts = Date.parse(m.repliedAt) || 0;
+        if (ts > maxTs) maxTs = ts;
+      }
+    });
+    if (maxTs > 0) {
+      try { localStorage.setItem(k, String(maxTs)); } catch (e) {}
+    }
+    notifyFeedback();
+  }
+
+  function getUnreadUserRepliesCount() {
+    const seen = getFeedbackSeenTs();
+    return feedbackMineCache.filter(m => m.adminReply && m.repliedAt && (Date.parse(m.repliedAt) || 0) > seen).length;
+  }
+
+  function getUnreadAdminFeedbackCount() {
+    if (!isAdmin()) return 0;
+    return feedbackAdminCache.filter(m => m.status === 'open').length;
+  }
+
+  function mapFeedbackRow(r) {
+    const prof = r.profiles && typeof r.profiles === 'object' ? (Array.isArray(r.profiles) ? r.profiles[0] : r.profiles) : null;
+    return {
+      id: r.id,
+      userId: r.user_id || null,
+      senderName: censorNickname((prof && prof.display_name) || (currentUser ? currentUser.displayName : 'Участник')),
+      senderIsAdmin: !!(prof && prof.role === 'admin'),
+      category: r.category || 'other',
+      message: r.message || '',
+      status: r.status || 'open',
+      adminReply: r.admin_reply || '',
+      repliedAt: r.replied_at || null,
+      createdAt: r.created_at || null
+    };
+  }
+
+  async function refreshMyFeedback() {
+    if (!sb || !currentUser) {
+      feedbackMineCache = [];
+      feedbackMineLoading = false;
+      feedbackMineError = '';
+      return [];
+    }
+    const myEpoch = authEpoch;
+    feedbackMineLoading = true;
+    feedbackMineError = '';
+    notifyFeedback();
+    try {
+      const q = `feedback_messages?select=id,user_id,category,message,status,admin_reply,replied_at,created_at&user_id=eq.${encodeURIComponent(currentUser.id)}&order=created_at.desc&limit=30`;
+      const res = await restFetch(q, { method: 'GET' }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут загрузки обращений.'
+      });
+      if (!res.ok) throw new Error(parseRestError(res, 'Ошибка загрузки обращений'));
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !currentUser) return [];
+      feedbackMineCache = rows.map(mapFeedbackRow);
+      feedbackMineError = '';
+      return feedbackMineCache;
+    } catch (e) {
+      if (myEpoch === authEpoch) feedbackMineError = e && e.message ? e.message : 'Ошибка загрузки обращений.';
+      throw e;
+    } finally {
+      feedbackMineLoading = false;
+      notifyFeedback();
+    }
+  }
+
+  async function sendFeedback(category, message) {
+    if (!sb || !currentUser) return { ok: false, error: 'Сначала войдите в профиль.' };
+    const cleanCat = ['bug', 'idea', 'question', 'other'].includes(category) ? category : 'other';
+    const text = String(message || '').trim();
+    if (text.length < 3) return { ok: false, error: 'Напишите хотя бы 3 символа.' };
+    if (text.length > 2000) return { ok: false, error: 'Сообщение слишком длинное (макс. 2000 символов).' };
+
+    let res;
+    try {
+      res = await restFetch('feedback_messages', {
+        method: 'POST',
+        headers: { 'Prefer': 'return=representation' },
+        body: JSON.stringify({ user_id: currentUser.id, category: cleanCat, message: text })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут отправки сообщения.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) {
+      return { ok: false, error: parseRestError(res, 'Не удалось отправить сообщение') };
+    }
+    const rows = tryParseJson(res.text) || [];
+    const created = rows[0] ? mapFeedbackRow(rows[0]) : null;
+    if (created) {
+      feedbackMineCache = [created, ...feedbackMineCache];
+      if (isAdmin()) feedbackAdminCache = [Object.assign({}, created, { senderName: censorNickname(currentUser.displayName), senderIsAdmin: true }), ...feedbackAdminCache];
+      notifyFeedback();
+    }
+    return { ok: true, item: created };
+  }
+
+  async function adminRefreshFeedback() {
+    if (!sb || !isAdmin()) {
+      feedbackAdminCache = [];
+      feedbackAdminLoading = false;
+      feedbackAdminError = '';
+      return [];
+    }
+    const myEpoch = authEpoch;
+    feedbackAdminLoading = true;
+    feedbackAdminError = '';
+    notifyFeedback();
+    try {
+      const q = 'feedback_messages?select=id,user_id,category,message,status,admin_reply,replied_at,created_at,profiles(display_name,role)&order=created_at.desc&limit=100';
+      const res = await restFetch(q, { method: 'GET' }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут загрузки обратной связи.'
+      });
+      if (!res.ok) throw new Error(parseRestError(res, 'Ошибка загрузки обратной связи'));
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !isAdmin()) return [];
+      feedbackAdminCache = rows.map(mapFeedbackRow);
+      feedbackAdminError = '';
+      return feedbackAdminCache;
+    } catch (e) {
+      if (myEpoch === authEpoch) feedbackAdminError = e && e.message ? e.message : 'Ошибка загрузки обратной связи.';
+      throw e;
+    } finally {
+      feedbackAdminLoading = false;
+      notifyFeedback();
+    }
+  }
+
+  async function adminUpdateFeedback(id, patch) {
+    if (!isAdmin()) return { ok: false, error: 'Недостаточно прав.' };
+    if (!id) return { ok: false, error: 'Не указано сообщение.' };
+    const payload = {};
+    if (patch.status !== undefined) payload.status = patch.status;
+    if (patch.adminReply !== undefined) {
+      const r = String(patch.adminReply || '').trim();
+      if (r.length > 2000) return { ok: false, error: 'Ответ слишком длинный (макс. 2000 символов).' };
+      payload.admin_reply = r || null;
+      payload.replied_at = r ? new Date().toISOString() : null;
+    }
+    let res;
+    try {
+      res = await restFetch(`feedback_messages?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Prefer': 'return=representation' },
+        body: JSON.stringify(payload)
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут сохранения ответа.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Ошибка сохранения ответа') };
+    feedbackAdminCache = feedbackAdminCache.map(m => {
+      if (m.id !== id) return m;
+      return Object.assign({}, m, {
+        status: payload.status !== undefined ? payload.status : m.status,
+        adminReply: payload.admin_reply !== undefined ? (payload.admin_reply || '') : m.adminReply,
+        repliedAt: payload.replied_at !== undefined ? payload.replied_at : m.repliedAt
+      });
+    });
+    feedbackMineCache = feedbackMineCache.map(m => {
+      if (m.id !== id) return m;
+      return Object.assign({}, m, {
+        status: payload.status !== undefined ? payload.status : m.status,
+        adminReply: payload.admin_reply !== undefined ? (payload.admin_reply || '') : m.adminReply,
+        repliedAt: payload.replied_at !== undefined ? payload.replied_at : m.repliedAt
+      });
+    });
+    notifyFeedback();
+    return { ok: true };
+  }
+
+  async function adminDeleteFeedback(id) {
+    if (!isAdmin()) return { ok: false, error: 'Недостаточно прав.' };
+    let res;
+    try {
+      res = await restFetch(`feedback_messages?id=eq.${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'Prefer': 'return=minimal' }
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут удаления сообщения.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Ошибка удаления сообщения') };
+    feedbackAdminCache = feedbackAdminCache.filter(m => m.id !== id);
+    feedbackMineCache = feedbackMineCache.filter(m => m.id !== id);
+    notifyFeedback();
     return { ok: true };
   }
 
@@ -1186,6 +1481,23 @@
     register,
     logout,
     changePassword,
+    changeNickname,
+    // Feedback
+    getMyFeedback: () => feedbackMineCache.slice(),
+    isMyFeedbackLoading: () => feedbackMineLoading,
+    getMyFeedbackError: () => feedbackMineError,
+    refreshMyFeedback,
+    sendFeedback,
+    getUnreadUserRepliesCount,
+    markUserRepliesSeen,
+    adminGetFeedback: () => feedbackAdminCache.slice(),
+    isAdminFeedbackLoading: () => feedbackAdminLoading,
+    getAdminFeedbackError: () => feedbackAdminError,
+    adminRefreshFeedback,
+    adminUpdateFeedback,
+    adminDeleteFeedback,
+    getUnreadAdminFeedbackCount,
+    onFeedbackChange: fn => { feedbackListeners.push(fn); },
     // Leaderboard & nickname filter
     isBadNickname,
     censorNickname,
