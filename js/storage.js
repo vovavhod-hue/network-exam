@@ -2,9 +2,12 @@
 // Все профили, статистика и админ-панель синхронизируются между любыми компьютерами и телефонами.
 // В клиенте используется ТОЛЬКО публичный publishable-ключ; секретных ключей, паролей и хэшей в коде нет!
 (function () {
-  const SUPABASE_URL = 'https://tzsombyfgkioybzsdhsc.supabase.co';
+  // Основной адрес — прокси в Yandex Cloud (РФ, работает быстро без VPN); запасной — прямой Supabase
+  const PROXY_SUPABASE_URL = 'https://d5dgraikc9m9teuvqkjj.sive1a5y.apigw.yandexcloud.net';
+  const DIRECT_SUPABASE_URL = 'https://tzsombyfgkioybzsdhsc.supabase.co';
+  const SUPABASE_URL = PROXY_SUPABASE_URL;
   const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_kNXsQXV_N7eE7Cr7gwOyLQ_QHVCi2uy';
-  const EDGE_FN_URL = `${SUPABASE_URL}/functions/v1/exam-admin`;
+  const EDGE_FN_PATH = '/functions/v1/exam-admin';
 
   const THEME_KEY = 'net_exam_theme_v1';
   const LEGACY_USERS_KEY = 'net_exam_users_v1';
@@ -232,6 +235,53 @@
     throw lastErr || new Error(msg);
   }
 
+  async function fetchPathWithFailover(pathAndQuery, init = {}, opts = {}) {
+    const primaryTimeouts = Array.isArray(opts.timeouts) ? opts.timeouts : [4000, 6000];
+    const fallbackTimeouts = Array.isArray(opts.fallbackTimeouts) ? opts.fallbackTimeouts : [4000, 6000];
+    const msg = opts.timeoutMsg || 'Таймаут ответа от Supabase.';
+    try {
+      const res = await fetchBodyWithRetry(
+        `${PROXY_SUPABASE_URL}${pathAndQuery}`,
+        init,
+        { timeouts: primaryTimeouts, onRetry: opts.onRetry, timeoutMsg: msg }
+      );
+      if (res.status >= 502 && res.status <= 504 && !opts.noFailover) {
+        if (opts.onRetry) { try { opts.onRetry(primaryTimeouts.length + 1, primaryTimeouts.length + fallbackTimeouts.length); } catch (e) {} }
+        return await fetchBodyWithRetry(
+          `${DIRECT_SUPABASE_URL}${pathAndQuery}`,
+          init,
+          { timeouts: fallbackTimeouts, timeoutMsg: msg }
+        );
+      }
+      return res;
+    } catch (primaryErr) {
+      if (opts.noFailover || !isAbortOrNetworkErr(primaryErr)) throw primaryErr;
+      if (opts.onRetry) { try { opts.onRetry(primaryTimeouts.length + 1, primaryTimeouts.length + fallbackTimeouts.length); } catch (e) {} }
+      return await fetchBodyWithRetry(
+        `${DIRECT_SUPABASE_URL}${pathAndQuery}`,
+        init,
+        { timeouts: fallbackTimeouts, timeoutMsg: msg }
+      );
+    }
+  }
+
+  function supabaseFetchWithFailover(input, init) {
+    const urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : String(input));
+    return abortableFetch(input, init, 5500).then(res => {
+      if (res.status >= 502 && res.status <= 504 && urlStr.startsWith(PROXY_SUPABASE_URL)) {
+        const directUrl = DIRECT_SUPABASE_URL + urlStr.slice(PROXY_SUPABASE_URL.length);
+        return abortableFetch(directUrl, init, 5500);
+      }
+      return res;
+    }).catch(err => {
+      if (urlStr.startsWith(PROXY_SUPABASE_URL) && isAbortOrNetworkErr(err)) {
+        const directUrl = DIRECT_SUPABASE_URL + urlStr.slice(PROXY_SUPABASE_URL.length);
+        return abortableFetch(directUrl, init, 5500);
+      }
+      throw err;
+    });
+  }
+
   function tryParseJson(text) {
     if (!text) return null;
     try { return JSON.parse(text); } catch (e) { return null; }
@@ -257,9 +307,11 @@
   const sb = (window.supabase && window.supabase.createClient)
     ? window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
         global: {
-          fetch: (input, init) => abortableFetch(input, init, 5000)
+          fetch: supabaseFetchWithFailover
         },
         auth: {
+          // Фиксированный ключ сессии: пользователи остаются в аккаунте после переезда на прокси!
+          storageKey: SUPABASE_AUTH_STORAGE_KEY,
           persistSession: true,
           autoRefreshToken: true,
           detectSessionInUrl: false,
@@ -402,14 +454,14 @@
     if (!token && !opts.allowAnon) {
       throw new Error('Сессия истекла — войдите заново.');
     }
-    const url = `${SUPABASE_URL}/rest/v1/${pathAndQuery}`;
+    const relPath = `/rest/v1/${pathAndQuery}`;
     const makeInit = tk => Object.assign({}, init, {
       headers: restHeaders(tk, init.headers || {}, init.method || 'GET')
     });
-    let res = await fetchBodyWithRetry(url, makeInit(token), opts);
+    let res = await fetchPathWithFailover(relPath, makeInit(token), opts);
     if (res.status === 401 && !opts.noRefresh) {
       const fresh = await refreshTokenOnce();
-      if (fresh) res = await fetchBodyWithRetry(url, makeInit(fresh), { timeouts: [4000], timeoutMsg: opts.timeoutMsg });
+      if (fresh) res = await fetchPathWithFailover(relPath, makeInit(fresh), { timeouts: [4500], fallbackTimeouts: [4500], timeoutMsg: opts.timeoutMsg });
     }
     return res;
   }
@@ -426,12 +478,13 @@
     }
     let res;
     try {
-      res = await fetchBodyWithRetry(EDGE_FN_URL, {
+      res = await fetchPathWithFailover(EDGE_FN_PATH, {
         method: 'POST',
         headers,
         body: JSON.stringify(payload)
       }, {
-        timeouts: opts.timeouts || [4000, 6000, 10000],
+        timeouts: opts.timeouts || [5000, 7500],
+        fallbackTimeouts: [6000, 8000],
         onRetry: opts.onRetry,
         timeoutMsg: 'Сервер отвечает слишком долго (таймаут).'
       });
@@ -690,21 +743,22 @@
     // Четыре попытки (3.5+5+7+9 с) переживают 20-секундный сброс зависшего HTTP/2-соединения у провайдера.
     let tokenRes;
     try {
-      tokenRes = await fetchBodyWithRetry(
-        `${SUPABASE_URL}/auth/v1/token?grant_type=password`,
+      tokenRes = await fetchPathWithFailover(
+        '/auth/v1/token?grant_type=password',
         {
           method: 'POST',
           headers: restHeaders('', {}, 'POST'),
           body: JSON.stringify({ email, password })
         },
         {
-          timeouts: [3500, 5000, 7000, 9000],
+          timeouts: [4500, 6500],
+          fallbackTimeouts: [4500, 6500],
           onRetry: (nextAttempt, total) => {
             if (myEpoch === authEpoch && onStatus) {
               onStatus(`Связь нестабильна, повтор (${nextAttempt}/${total})…`);
             }
           },
-          timeoutMsg: 'Supabase отвечает слишком долго. Проверьте интернет или VPN и попробуйте ещё раз.'
+          timeoutMsg: 'Сервер отвечает слишком долго. Проверьте интернет и попробуйте ещё раз.'
         }
       );
     } catch (e) {

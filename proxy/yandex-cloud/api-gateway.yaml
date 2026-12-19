@@ -1,0 +1,26 @@
+openapi: 3.0.0
+info:
+  title: network-exam-supabase-proxy
+  version: 1.0.0
+paths:
+  /health:
+    x-yc-apigateway-any-method:
+      x-yc-apigateway-integration:
+        type: cloud_functions
+        function_id: d4evqem16n0861snb568
+        service_account_id: <ВСТАВЬ_SERVICE_ACCOUNT_ID>
+        payload_format_version: '1.0'
+  /{proxy+}:
+    x-yc-apigateway-any-method:
+      x-yc-apigateway-integration:
+        type: cloud_functions
+        function_id: d4evqem16n0861snb568
+        service_account_id: <ВСТАВЬ_SERVICE_ACCOUNT_ID>
+        payload_format_version: '1.0'
+    parameters:
+      - name: proxy
+        in: path
+        required: true
+        schema:
+          type: string
+        style: simple
