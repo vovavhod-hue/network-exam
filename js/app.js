@@ -51,7 +51,9 @@
     cli: { title: 'CLI-тренажёр (Cisco IOS)', sub: 'Пошаговая сборка и ручной ввод команд для Q7, Q8, Q11, Q14, Q15, Q18, Q19' },
     flashcards: { title: 'Карточки для запоминания', sub: '49 быстрых карточек: порты, OSI, AD, STP, формулы и команды' },
     cheatsheet: { title: 'Шпаргалка к экзамену', sub: 'Компактные сводные таблицы (удобно распечатать или сохранить в PDF)' },
-    quiz: { title: 'Тест-разминка (опционально)', sub: 'На экзамене теста нет — используйте для быстрой проверки терминов и портов' }
+    quiz: { title: 'Тест-разминка (опционально)', sub: 'На экзамене теста нет — используйте для быстрой проверки терминов и портов' },
+    profile: { title: 'Мой профиль и статистика', sub: 'Личная успеваемость, история билетов, смена пароля и резервная копия прогресса' },
+    admin: { title: 'Панель администратора', sub: 'Просмотр пользователей, их готовности, статистики и управление аккаунтами' }
   };
 
   function countWords(text) {
@@ -133,8 +135,54 @@
     // Exam Simulator (2 open questions + 1 practical task)
     examPracticeMode: 'any', // 'any' | 'official' | 'classful' | 'vlsm'
     exam: null,
-    examTimerId: null
+    examTimerId: null,
+    // Auth & Admin UI
+    authTab: 'login',
+    authError: '',
+    adminSearch: '',
+    adminExpandedKey: null
   };
+
+  function fmtDate(ts) {
+    if (!ts) return '—';
+    try {
+      return new Date(ts).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    } catch (e) {
+      return '—';
+    }
+  }
+
+  function resetEphemeralUserState() {
+    stopExamTimer();
+    if (window.VoiceDictation) VoiceDictation.stop();
+    ui.quizSession = null;
+    ui.theoryExpanded = new Set();
+    ui.theoryRevealed = new Set();
+    ui.theoryEssence = {};
+    ui.randomProblem = null;
+    resetPracticeFormState();
+    ui.exam = null;
+    ui.adminExpandedKey = null;
+    ui.adminSearch = '';
+    initCliLab('cli-ssh');
+    rebuildFcList(false);
+  }
+
+  function syncSidebarUser() {
+    const u = Store.getUser();
+    const navAdmin = $('#navAdmin');
+    if (navAdmin) navAdmin.hidden = !Store.isAdmin();
+    if (!u) return;
+    const av = $('#suAvatar');
+    if (av) {
+      av.textContent = (u.displayName || '?').trim().charAt(0).toUpperCase();
+      av.classList.toggle('admin', u.role === 'admin');
+    }
+    const nm = $('#suName');
+    if (nm) nm.textContent = u.displayName;
+    const rl = $('#suRole');
+    if (rl) rl.textContent = u.role === 'admin' ? 'Администратор' : 'Ученик';
+  }
 
   // ===== Sidebar & Theme =====
   function applyTheme(theme) {
@@ -234,6 +282,10 @@
 
   function navigate(view) {
     if (!VIEW_META[view]) return;
+    if (view === 'admin' && !Store.isAdmin()) {
+      toast('Доступ только для администратора');
+      return;
+    }
     if (window.VoiceDictation) VoiceDictation.stop();
     currentView = view;
     $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === view));
@@ -249,7 +301,110 @@
     $('#sidebarBackdrop').classList.remove('open');
   }
 
+  function renderAuthGate() {
+    const gate = $('#authGate');
+    const shell = $('#appShell');
+    gate.hidden = false;
+    shell.hidden = true;
+    const isReg = ui.authTab === 'register';
+
+    gate.innerHTML = `
+      <div class="auth-card">
+        <div class="auth-brand">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none">
+              <circle cx="8.5" cy="9.5" r="3" stroke="currentColor" stroke-width="2.2" />
+              <circle cx="23.5" cy="9.5" r="3" stroke="currentColor" stroke-width="2.2" />
+              <circle cx="16" cy="23" r="3" stroke="currentColor" stroke-width="2.2" />
+              <path d="M11.5 9.5h9M10.2 12l4.2 8.4M21.8 12l-4.2 8.4" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+            </svg>
+          </div>
+          <div>
+            <h1>Сетевой Экзамен</h1>
+            <p>Войдите, чтобы сохранять статистику и историю билетов</p>
+          </div>
+        </div>
+
+        <div class="auth-tabs">
+          <button type="button" class="auth-tab ${!isReg ? 'active' : ''}" data-atab="login">Вход</button>
+          <button type="button" class="auth-tab ${isReg ? 'active' : ''}" data-atab="register">Регистрация</button>
+        </div>
+
+        ${ui.authError ? `<div class="auth-error">${esc(ui.authError)}</div>` : ''}
+
+        <form id="authForm" class="stack-12" autocomplete="off">
+          <div class="field">
+            <label for="authUser">Имя пользователя</label>
+            <input id="authUser" class="input" type="text" placeholder="Например: Алексей" maxlength="32" required autofocus />
+          </div>
+          <div class="field">
+            <label for="authPass">Пароль</label>
+            <input id="authPass" class="input" type="password" placeholder="Введите пароль" required />
+          </div>
+          ${isReg ? `
+            <div class="field">
+              <label for="authPass2">Повторите пароль</label>
+              <input id="authPass2" class="input" type="password" placeholder="Повторите пароль" required />
+            </div>
+          ` : ''}
+          <button type="submit" class="btn btn-primary btn-lg" style="width:100%; margin-top:4px">
+            ${isReg ? 'Создать профиль и войти' : 'Войти в профиль'}
+          </button>
+        </form>
+
+        <div class="auth-foot">
+          <span>Профили хранятся локально в этом браузере. Для переноса прогресса используйте экспорт JSON.</span>
+          <button type="button" class="btn btn-sm btn-ghost" id="authThemeBtn">${Store.getTheme() === 'dark' ? '☀️' : '🌙'}</button>
+        </div>
+      </div>
+    `;
+
+    $$('[data-atab]', gate).forEach(b => b.onclick = () => {
+      ui.authTab = b.dataset.atab;
+      ui.authError = '';
+      renderAuthGate();
+    });
+
+    $('#authThemeBtn').onclick = () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      applyTheme(next);
+      Store.setTheme(next);
+      renderAuthGate();
+    };
+
+    $('#authForm').onsubmit = e => {
+      e.preventDefault();
+      const name = $('#authUser').value;
+      const pass = $('#authPass').value;
+      const res = isReg
+        ? Store.register(name, pass, $('#authPass2').value)
+        : Store.login(name, pass);
+      if (!res.ok) {
+        ui.authError = res.error;
+        renderAuthGate();
+        return;
+      }
+      ui.authError = '';
+      resetEphemeralUserState();
+      gate.hidden = true;
+      shell.hidden = false;
+      currentView = 'dashboard';
+      $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === 'dashboard'));
+      $('#pageTitle').textContent = VIEW_META.dashboard.title;
+      $('#pageSubtitle').textContent = VIEW_META.dashboard.sub;
+      toast(`Добро пожаловать, ${res.user.displayName}!`);
+      render();
+    };
+  }
+
   function render() {
+    if (!Store.isAuthenticated()) {
+      renderAuthGate();
+      return;
+    }
+    $('#authGate').hidden = true;
+    $('#appShell').hidden = false;
+    syncSidebarUser();
     updateSidebarStats();
     const root = $('#viewContainer');
     if (currentView === 'dashboard') renderDashboard(root);
@@ -260,6 +415,11 @@
     else if (currentView === 'flashcards') renderFlashcards(root);
     else if (currentView === 'cheatsheet') renderCheatsheet(root);
     else if (currentView === 'exam') renderExam(root);
+    else if (currentView === 'profile') renderProfile(root);
+    else if (currentView === 'admin') {
+      if (!Store.isAdmin()) { navigate('dashboard'); return; }
+      renderAdmin(root);
+    }
   }
 
   // =========================================================
@@ -1960,12 +2120,375 @@
     };
   }
 
+  // =========================================================
+  // 9. PROFILE
+  // =========================================================
+  function renderProfile(root) {
+    const u = Store.getUser();
+    const r = Store.getOverallReadiness();
+    const data = Store.get();
+
+    const modStats = [1, 2, 3].map(m => {
+      const topics = THEORY_DATA.filter(t => t.module === m);
+      const names = {
+        1: 'Модуль 1: Основы, протоколы и адресация',
+        2: 'Модуль 2: Коммутация и маршрутизация',
+        3: 'Модуль 3: NAT, ACL и Wi-Fi'
+      };
+      let sum = 0, cov = 0;
+      topics.forEach(t => {
+        const s = Store.getTopicScore(t.id);
+        if (s.pct !== null) { sum += s.pct; cov++; }
+      });
+      const avg = topics.length ? Math.round(sum / topics.length) : 0;
+      return { m, name: names[m], avg, cov, total: topics.length };
+    });
+
+    const history = data.examHistory || [];
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card">
+          <div class="profile-hero">
+            <div class="profile-id">
+              <div class="user-avatar lg ${u.role === 'admin' ? 'admin' : ''}">${esc((u.displayName || '?').charAt(0).toUpperCase())}</div>
+              <div>
+                <div class="row-wrap">
+                  <h2>${esc(u.displayName)}</h2>
+                  <span class="chip ${u.role === 'admin' ? 'amber' : 'blue'}">${u.role === 'admin' ? 'Администратор' : 'Ученик'}</span>
+                </div>
+                <div class="text-sm text-soft">Создан: ${esc(fmtDate(u.createdAt))} · Последний вход: ${esc(fmtDate(u.lastLoginAt))}</div>
+              </div>
+            </div>
+            <div class="row-wrap">
+              ${u.role === 'admin' ? `<button class="btn btn-sm" id="profGoAdmin">Открыть админ-панель</button>` : ''}
+              <button class="btn btn-sm btn-danger" id="profLogoutBtn">Выйти из аккаунта</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-4">
+          <div class="card stat-card">
+            <span class="stat-label">Общая готовность</span>
+            <span class="stat-value">${r.overall}%</span>
+            <span class="stat-sub">Темы: ${r.covered}/${r.totalTheory} · Уверенно: ${r.goodCount}</span>
+          </div>
+          <div class="card stat-card">
+            <span class="stat-label">Экзаменационных билетов</span>
+            <span class="stat-value">${r.examsCount}</span>
+            <span class="stat-sub">${r.bestExamPct !== null ? `Лучший: ${r.bestExamPct}% · Средний: ${r.avgExamPct}%` : 'Ещё не сдавали'}</span>
+          </div>
+          <div class="card stat-card">
+            <span class="stat-label">Практика и CLI</span>
+            <span class="stat-value">${r.practicalSolved}/${r.totalPractical} · ${r.cliSolved}/${r.totalCli}</span>
+            <span class="stat-sub">Случайных задач решено: ${data.randomPracticalCount || 0}</span>
+          </div>
+          <div class="card stat-card">
+            <span class="stat-label">Карточки</span>
+            <span class="stat-value">${r.fcKnown}/${r.totalFc}</span>
+            <span class="stat-sub">Отмечены как «Знаю»</span>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3 class="card-title mb-12">Успеваемость по модулям</h3>
+            <div class="stack-12">
+              ${modStats.map(ms => `
+                <div class="module-bar-row">
+                  <div class="module-bar-head">
+                    <span><b>${esc(ms.name)}</b></span>
+                    <span class="mono">${ms.avg}% (${ms.cov}/${ms.total})</span>
+                  </div>
+                  <div class="progress-track">
+                    <div class="progress-fill ${ms.avg >= 75 ? 'good' : ms.avg >= 45 ? 'mid' : ms.avg > 0 ? 'low' : ''}" style="width:${ms.avg}%"></div>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title mb-12">Смена пароля</h3>
+            <form id="changePassForm" class="stack-12">
+              <div class="field">
+                <label for="cpOld">Текущий пароль</label>
+                <input id="cpOld" type="password" class="input" required />
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label for="cpNew">Новый пароль</label>
+                  <input id="cpNew" type="password" class="input" placeholder="Мин. 3 символа" required />
+                </div>
+                <div class="field">
+                  <label for="cpNew2">Повторите новый</label>
+                  <input id="cpNew2" type="password" class="input" required />
+                </div>
+              </div>
+              <div class="row-wrap">
+                <button type="submit" class="btn btn-primary btn-sm">Обновить пароль</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">История экзаменационных билетов (2 + 1)</h3>
+              <p class="card-subtitle">Все сохранённые попытки для профиля «${esc(u.displayName)}»</p>
+            </div>
+            <div class="row-wrap">
+              <button class="btn btn-sm" id="profExportBtn">Экспорт JSON</button>
+              <button class="btn btn-sm" id="profImportBtn">Импорт JSON</button>
+              <button class="btn btn-sm btn-danger" id="profResetBtn">Сбросить мою статистику</button>
+            </div>
+          </div>
+          ${history.length ? `
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Дата</th><th>Балл</th><th>Процент</th><th>Оценка / билет</th></tr></thead><tbody>
+              ${history.map(h => `
+                <tr>
+                  <td class="mono text-sm">${esc(h.date)}</td>
+                  <td class="mono">${h.score} / ${h.max}</td>
+                  <td><span class="chip ${h.pct >= 68 ? 'green' : h.pct >= 50 ? 'amber' : 'red'}">${h.pct}%</span></td>
+                  <td>${esc(h.label)}</td>
+                </tr>
+              `).join('')}
+            </tbody></table></div>
+          ` : '<div class="empty-state">У вас пока нет сохранённых экзаменационных билетов.</div>'}
+        </div>
+      </div>
+    `;
+
+    if ($('#profGoAdmin')) $('#profGoAdmin').onclick = () => navigate('admin');
+    $('#profLogoutBtn').onclick = handleLogout;
+    $('#changePassForm').onsubmit = e => {
+      e.preventDefault();
+      const res = Store.changePassword($('#cpOld').value, $('#cpNew').value, $('#cpNew2').value);
+      if (!res.ok) { toast(res.error, 4000); return; }
+      toast('Пароль успешно изменён!');
+      e.target.reset();
+    };
+    $('#profExportBtn').onclick = () => {
+      const blob = new Blob([Store.exportJson()], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `network-exam-${u.key}-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      toast('Прогресс экспортирован');
+    };
+    $('#profImportBtn').onclick = () => $('#importProgressInput').click();
+    $('#profResetBtn').onclick = () => {
+      if (confirm(`Сбросить всю статистику профиля «${u.displayName}»?`)) {
+        Store.reset();
+        resetEphemeralUserState();
+        render();
+        toast('Статистика профиля сброшена');
+      }
+    };
+  }
+
+  // =========================================================
+  // 10. ADMIN PANEL
+  // =========================================================
+  function renderAdmin(root) {
+    const allUsers = Store.adminListUsers();
+    const q = ui.adminSearch.trim().toLowerCase();
+    const filtered = allUsers
+      .filter(u => !q || u.displayName.toLowerCase().includes(q) || u.key.includes(q))
+      .sort((a, b) => (a.role === 'admin' ? -1 : b.role === 'admin' ? 1 : b.readiness.overall - a.readiness.overall));
+
+    const avgReady = allUsers.length
+      ? Math.round(allUsers.reduce((s, u) => s + u.readiness.overall, 0) / allUsers.length)
+      : 0;
+    const totalExams = allUsers.reduce((s, u) => s + u.readiness.examsCount, 0);
+    const bestReady = allUsers.length ? Math.max(...allUsers.map(u => u.readiness.overall)) : 0;
+
+    const expanded = ui.adminExpandedKey ? allUsers.find(u => u.key === ui.adminExpandedKey) : null;
+
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="trap-box">
+          <strong>Важно про хранение данных на GitHub Pages</strong>
+          Сайт полностью статический (без серверной базы данных), поэтому здесь отображаются все профили, созданные в <b>этом браузере</b>. Чтобы видеть учеников, которые заходят с других компьютеров и телефонов, понадобится подключить облачную БД (например, бесплатный Supabase).
+        </div>
+
+        <div class="grid-4">
+          <div class="card stat-card"><span class="stat-label">Всего пользователей</span><span class="stat-value">${allUsers.length}</span></div>
+          <div class="card stat-card"><span class="stat-label">Средняя готовность</span><span class="stat-value">${avgReady}%</span></div>
+          <div class="card stat-card"><span class="stat-label">Всего сдано билетов</span><span class="stat-value">${totalExams}</span></div>
+          <div class="card stat-card"><span class="stat-label">Лучшая готовность</span><span class="stat-value">${bestReady}%</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Пользователи и успеваемость</h3>
+              <p class="card-subtitle">Нажмите «Подробнее», чтобы посмотреть карту знаний Q1–Q23 и историю конкретного пользователя</p>
+            </div>
+            <button class="btn btn-sm" id="admExportAll">Экспорт всех (JSON)</button>
+          </div>
+
+          <div class="row-wrap mb-12">
+            <input id="admSearch" class="input" type="search" placeholder="Поиск по имени..." value="${esc(ui.adminSearch)}" style="max-width:300px" />
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Пользователь</th>
+                  <th>Роль</th>
+                  <th>Готовность</th>
+                  <th>Темы</th>
+                  <th>Подсети</th>
+                  <th>CLI</th>
+                  <th>Билеты</th>
+                  <th>Последний вход</th>
+                  <th>Действия</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${filtered.map(u => `
+                  <tr>
+                    <td><b>${esc(u.displayName)}</b></td>
+                    <td><span class="chip ${u.role === 'admin' ? 'amber' : ''}">${u.role === 'admin' ? 'Админ' : 'Ученик'}</span></td>
+                    <td><span class="chip ${u.readiness.overall >= 75 ? 'green' : u.readiness.overall >= 45 ? 'amber' : 'red'}">${u.readiness.overall}%</span></td>
+                    <td class="mono">${u.readiness.covered}/${u.readiness.totalTheory}</td>
+                    <td class="mono">${u.readiness.practicalSolved}/${u.readiness.totalPractical}</td>
+                    <td class="mono">${u.readiness.cliSolved}/${u.readiness.totalCli}</td>
+                    <td class="mono">${u.readiness.examsCount}${u.readiness.bestExamPct !== null ? ` (${u.readiness.bestExamPct}%)` : ''}</td>
+                    <td class="text-sm text-soft">${esc(fmtDate(u.lastLoginAt))}</td>
+                    <td>
+                      <div class="row-wrap" style="gap:5px">
+                        <button class="btn btn-sm" data-adm-view="${esc(u.key)}">${ui.adminExpandedKey === u.key ? 'Скрыть' : 'Подробнее'}</button>
+                        <button class="btn btn-sm" data-adm-pass="${esc(u.key)}">Пароль</button>
+                        ${u.role !== 'admin' ? `<button class="btn btn-sm btn-danger" data-adm-del="${esc(u.key)}">Удалить</button>` : ''}
+                      </div>
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+
+          ${expanded ? `
+            <div class="admin-user-detail">
+              <div class="row-wrap mb-12" style="justify-content:space-between">
+                <strong>Профиль: ${esc(expanded.displayName)} (${expanded.readiness.overall}%)</strong>
+                <span class="text-sm text-soft">Создан: ${esc(fmtDate(expanded.createdAt))} · Карточки: ${expanded.readiness.fcKnown}/${expanded.readiness.totalFc} · Случайных задач: ${expanded.data.randomPracticalCount || 0}</span>
+              </div>
+              <div class="text-sm text-soft mb-8">Карта знаний Q1–Q21, Q23:</div>
+              <div class="heatmap compact mb-12">
+                ${THEORY_DATA.map(t => {
+                  const s = Store.computeTopicScoreFor(expanded.data, t.id);
+                  return `<div class="heat-tile state-${s.status}" title="Q${t.id}: ${esc(t.title)}"><span class="ht-id">Q${t.id}</span><span class="ht-val">${s.pct !== null ? s.pct + '%' : '—'}</span></div>`;
+                }).join('')}
+              </div>
+              <div class="text-sm text-soft mb-8">Практические задачи:</div>
+              <div class="heatmap compact mb-12">
+                ${PRACTICAL_DATA.problems.map(p => {
+                  const done = expanded.data.practicalSolved && expanded.data.practicalSolved[p.id] && expanded.data.practicalSolved[p.id].solved;
+                  const att = expanded.data.practicalSolved && expanded.data.practicalSolved[p.id] ? expanded.data.practicalSolved[p.id].attempts : 0;
+                  return `<div class="heat-tile state-${done ? 'good' : att > 0 ? 'weak' : 'none'}"><span class="ht-id">П${p.num}</span><span class="ht-val">${done ? '✓' : att > 0 ? '!' : '—'}</span></div>`;
+                }).join('')}
+              </div>
+              ${expanded.data.examHistory && expanded.data.examHistory.length ? `
+                <div class="text-sm text-soft mb-8">Последние билеты:</div>
+                <div class="table-wrap"><table class="data-table"><thead><tr><th>Дата</th><th>Балл</th><th>%</th><th>Оценка / вопросы</th></tr></thead><tbody>
+                  ${expanded.data.examHistory.slice(0, 6).map(h => `<tr><td class="mono text-sm">${esc(h.date)}</td><td class="mono">${h.score}/${h.max}</td><td class="mono">${h.pct}%</td><td>${esc(h.label)}</td></tr>`).join('')}
+                </tbody></table></div>
+              ` : '<div class="text-sm text-soft">Пользователь ещё не сохранял экзаменационные билеты.</div>'}
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="card">
+          <h3 class="card-title mb-12">Создать нового пользователя</h3>
+          <form id="admCreateForm" class="row-wrap" style="align-items:flex-end">
+            <div class="field" style="flex:1; min-width:180px">
+              <label for="admNewName">Имя</label>
+              <input id="admNewName" class="input" placeholder="Например: Мария" required />
+            </div>
+            <div class="field" style="flex:1; min-width:180px">
+              <label for="admNewPass">Пароль</label>
+              <input id="admNewPass" class="input" type="password" placeholder="Мин. 3 символа" required />
+            </div>
+            <button type="submit" class="btn btn-primary">Создать</button>
+          </form>
+        </div>
+      </div>
+    `;
+
+    $('#admSearch').oninput = e => {
+      ui.adminSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      render();
+      const inp = $('#admSearch');
+      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+    };
+    $('#admExportAll').onclick = () => {
+      const blob = new Blob([Store.adminExportAll()], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `network-exam-all-users-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      toast('База пользователей экспортирована');
+    };
+    $$('[data-adm-view]', root).forEach(b => b.onclick = () => {
+      const k = b.dataset.admView;
+      ui.adminExpandedKey = ui.adminExpandedKey === k ? null : k;
+      render();
+    });
+    $$('[data-adm-pass]', root).forEach(b => b.onclick = () => {
+      const k = b.dataset.admPass;
+      const target = allUsers.find(x => x.key === k);
+      const np = prompt(`Введите новый пароль для «${target ? target.displayName : k}» (мин. 3 символа):`);
+      if (np === null) return;
+      const res = Store.adminResetPassword(k, np);
+      if (!res.ok) toast(res.error, 4000);
+      else toast('Пароль обновлён');
+    });
+    $$('[data-adm-del]', root).forEach(b => b.onclick = () => {
+      const k = b.dataset.admDel;
+      const target = allUsers.find(x => x.key === k);
+      if (!confirm(`Удалить профиль «${target ? target.displayName : k}» и всю его статистику?`)) return;
+      const res = Store.adminDeleteUser(k);
+      if (!res.ok) toast(res.error, 4000);
+      else {
+        if (ui.adminExpandedKey === k) ui.adminExpandedKey = null;
+        toast('Пользователь удалён');
+        render();
+      }
+    });
+    $('#admCreateForm').onsubmit = e => {
+      e.preventDefault();
+      const res = Store.adminCreateUser($('#admNewName').value, $('#admNewPass').value);
+      if (!res.ok) { toast(res.error, 4000); return; }
+      toast(`Пользователь «${res.user.displayName}» создан`);
+      e.target.reset();
+      render();
+    };
+  }
+
+  function handleLogout() {
+    resetEphemeralUserState();
+    Store.logout();
+    ui.authTab = 'login';
+    ui.authError = '';
+    render();
+    toast('Вы вышли из профиля');
+  }
+
   // ===== Global Listeners & Init =====
   function init() {
-    applyTheme(Store.get().theme || 'light');
+    applyTheme(Store.getTheme());
 
     $$('.nav-item').forEach(btn => btn.onclick = () => navigate(btn.dataset.view));
     $('#quickDiagnosticBtn').onclick = () => navigate('exam');
+    $('#suOpenProfile').onclick = () => navigate('profile');
+    $('#logoutBtn').onclick = handleLogout;
 
     $('#themeToggle').onclick = () => {
       const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
@@ -1987,7 +2510,7 @@
       reader.onload = () => {
         try {
           Store.importJson(String(reader.result));
-          applyTheme(Store.get().theme || 'light');
+          applyTheme(Store.getTheme());
           render();
           toast('Прогресс импортирован!');
         } catch (err) {
