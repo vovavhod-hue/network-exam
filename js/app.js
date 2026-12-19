@@ -360,6 +360,103 @@
     return (Store.censorNickname ? Store.censorNickname(name) : String(name || ''));
   }
 
+  function findAvatarPreset(url) {
+    const list = Store.AVATAR_PRESETS || [];
+    return list.find(p => p.id === url) || null;
+  }
+
+  function renderAvatarHtml(name, rawAvatarUrl, extraCls = '') {
+    const safeUrl = Store.sanitizeAvatarUrl ? Store.sanitizeAvatarUrl(rawAvatarUrl) : null;
+    const preset = safeUrl ? findAvatarPreset(safeUrl) : null;
+    const letter = esc((name || '?').trim().charAt(0).toUpperCase());
+    if (preset) {
+      return `<div class="user-avatar has-preset ${extraCls}" style="background:${preset.bg}" title="${esc(preset.label)}">${preset.emoji}</div>`;
+    }
+    if (safeUrl) {
+      return `<div class="user-avatar has-photo ${extraCls}"><img class="avatar-img" src="${safeUrl}" alt="" loading="lazy" /></div>`;
+    }
+    return `<div class="user-avatar ${extraCls}">${letter}</div>`;
+  }
+
+  function applyAvatarToEl(el, name, rawAvatarUrl, isAdminFlag) {
+    if (!el) return;
+    const safeUrl = Store.sanitizeAvatarUrl ? Store.sanitizeAvatarUrl(rawAvatarUrl) : null;
+    const preset = safeUrl ? findAvatarPreset(safeUrl) : null;
+    el.classList.toggle('admin', !!isAdminFlag);
+    el.classList.toggle('has-preset', !!preset);
+    el.classList.toggle('has-photo', !!safeUrl && !preset);
+    if (preset) {
+      el.style.background = preset.bg;
+      el.textContent = preset.emoji;
+    } else if (safeUrl) {
+      el.style.background = '';
+      el.innerHTML = `<img class="avatar-img" src="${safeUrl}" alt="" />`;
+    } else {
+      el.style.background = '';
+      el.textContent = (name || '?').trim().charAt(0).toUpperCase();
+    }
+  }
+
+  function processAvatarFile(file) {
+    return new Promise((resolve, reject) => {
+      if (!file) { reject(new Error('Файл не выбран.')); return; }
+      const okTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+      if (!okTypes.includes(file.type)) {
+        reject(new Error('Поддерживаются только PNG, JPG, WebP или GIF (SVG запрещён).'));
+        return;
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        reject(new Error('Файл слишком большой (макс. 10 МБ).'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Не удалось прочитать файл.'));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error('Не удалось открыть изображение.'));
+        img.onload = () => {
+          const nw = img.naturalWidth || img.width;
+          const nh = img.naturalHeight || img.height;
+          if (!nw || !nh) { reject(new Error('Пустое изображение.')); return; }
+          const side = Math.min(nw, nh);
+          const sx = Math.round((nw - side) / 2);
+          const sy = Math.round((nh - side) / 2);
+
+          const tryEncode = (px, mime, quality) => {
+            const c = document.createElement('canvas');
+            c.width = px;
+            c.height = px;
+            const ctx = c.getContext('2d');
+            if (mime === 'image/jpeg') {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, px, px);
+            }
+            ctx.drawImage(img, sx, sy, side, side, 0, 0, px, px);
+            const url = c.toDataURL(mime, quality);
+            return url.startsWith(`data:${mime};base64,`) ? url : '';
+          };
+
+          const attempts = [
+            [112, 'image/webp', 0.78],
+            [112, 'image/jpeg', 0.78],
+            [112, 'image/jpeg', 0.60],
+            [96, 'image/jpeg', 0.58]
+          ];
+          for (const [px, mime, q] of attempts) {
+            const out = tryEncode(px, mime, q);
+            if (out && out.length <= 44000) {
+              resolve(out);
+              return;
+            }
+          }
+          reject(new Error('Не удалось сжать изображение до 32 КБ — попробуйте другое фото.'));
+        };
+        img.src = String(reader.result);
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
   function crownIconSvg(cls = 'sm') {
     return `<span class="lb-crown-icon ${cls}" aria-hidden="true" title="Лидер рейтинга"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 18h18l-1.35-10.2-4.65 4.2L12 5l-3 7-4.65-4.2L3 18zm1 2.2h16v1.8H4v-1.8z"/></svg></span>`;
   }
@@ -370,11 +467,7 @@
     if (navAdmin) navAdmin.hidden = !Store.isAdmin();
     if (!u) return;
     const shownName = safeDisplayName(u.displayName);
-    const av = $('#suAvatar');
-    if (av) {
-      av.textContent = (shownName || '?').trim().charAt(0).toUpperCase();
-      av.classList.toggle('admin', u.role === 'admin');
-    }
+    applyAvatarToEl($('#suAvatar'), shownName, u.avatarUrl, u.role === 'admin');
     const nm = $('#suName');
     if (nm) nm.textContent = shownName;
     const rl = $('#suRole');
@@ -2379,7 +2472,7 @@
         <div class="card">
           <div class="profile-hero">
             <div class="profile-id">
-              <div class="user-avatar lg ${u.role === 'admin' ? 'admin' : ''}">${esc((shownName || '?').charAt(0).toUpperCase())}</div>
+              ${renderAvatarHtml(shownName, u.avatarUrl, `lg ${u.role === 'admin' ? 'admin' : ''}`)}
               <div>
                 <div class="row-wrap">
                   <h2>${esc(shownName)}</h2>
@@ -2391,6 +2484,31 @@
             <div class="row-wrap">
               ${u.role === 'admin' ? `<button class="btn btn-sm" id="profGoAdmin">Открыть админ-панель</button>` : ''}
               <button class="btn btn-sm btn-danger" id="profLogoutBtn">Выйти из аккаунта</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Аватарка профиля</h3>
+              <p class="card-subtitle">Видна в таблице лидеров, в меню и администратору. Фото автоматически сжимается до 112×112</p>
+            </div>
+            <div class="row-wrap">
+              <button type="button" class="btn btn-primary btn-sm" id="avatarUploadBtn">Загрузить фото</button>
+              ${u.avatarUrl ? `<button type="button" class="btn btn-sm" id="avatarClearBtn">Убрать</button>` : ''}
+            </div>
+          </div>
+          <input type="file" id="avatarFileInput" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+          <div class="avatar-picker-row">
+            ${renderAvatarHtml(shownName, u.avatarUrl, `lg ${u.role === 'admin' ? 'admin' : ''}`)}
+            <div>
+              <div class="text-sm text-soft mb-8">Или выберите готовую иконку:</div>
+              <div class="avatar-presets">
+                ${(Store.AVATAR_PRESETS || []).map(p => `
+                  <button type="button" class="avatar-preset-btn ${u.avatarUrl === p.id ? 'active' : ''}" data-avatar-preset="${esc(p.id)}" style="background:${p.bg}" title="${esc(p.label)}" aria-label="${esc(p.label)}">${p.emoji}</button>
+                `).join('')}
+              </div>
             </div>
           </div>
         </div>
@@ -2504,6 +2622,59 @@
 
     if ($('#profGoAdmin')) $('#profGoAdmin').onclick = () => navigate('admin');
     $('#profLogoutBtn').onclick = handleLogout;
+    if ($('#avatarUploadBtn')) {
+      $('#avatarUploadBtn').onclick = () => $('#avatarFileInput').click();
+    }
+    if ($('#avatarFileInput')) {
+      $('#avatarFileInput').onchange = async e => {
+        const file = e.target.files && e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        const btn = $('#avatarUploadBtn');
+        if (btn) { btn.disabled = true; btn.textContent = 'Сжимаем…'; }
+        try {
+          const dataUrl = await processAvatarFile(file);
+          if (btn) btn.textContent = 'Сохраняем…';
+          const res = await Store.updateAvatar(dataUrl);
+          if (!res.ok) toast(res.error, 4500);
+          else {
+            syncSidebarUser();
+            toast('Аватарка обновлена!');
+            render();
+          }
+        } catch (err) {
+          toast(err && err.message ? err.message : 'Ошибка загрузки фото', 4500);
+        } finally {
+          const b2 = $('#avatarUploadBtn');
+          if (b2) { b2.disabled = false; b2.textContent = 'Загрузить фото'; }
+        }
+      };
+    }
+    if ($('#avatarClearBtn')) {
+      $('#avatarClearBtn').onclick = async () => {
+        const b = $('#avatarClearBtn');
+        if (b) { b.disabled = true; b.textContent = 'Убираем…'; }
+        const res = await Store.updateAvatar(null);
+        if (!res.ok) toast(res.error, 4500);
+        else {
+          syncSidebarUser();
+          toast('Аватарка убрана');
+          render();
+        }
+      };
+    }
+    $$('[data-avatar-preset]', root).forEach(btn => btn.onclick = async () => {
+      const presetId = btn.dataset.avatarPreset;
+      btn.disabled = true;
+      const res = await Store.updateAvatar(presetId);
+      btn.disabled = false;
+      if (!res.ok) toast(res.error, 4500);
+      else {
+        syncSidebarUser();
+        toast('Аватарка обновлена!');
+        render();
+      }
+    });
     if ($('#changeNickForm')) {
       $('#changeNickForm').onsubmit = async e => {
         e.preventDefault();
@@ -2609,7 +2780,7 @@
                 <div class="lb-podium-card place-${p.rank} ${p.isMe ? 'is-me' : ''}">
                   ${p.rank === 1 ? `<div class="lb-podium-crown">${crownIconSvg('lg')}</div>` : ''}
                   <div class="lb-avatar-wrap">
-                    <div class="user-avatar lg ${avCls}">${esc((name || '?').charAt(0).toUpperCase())}</div>
+                    ${renderAvatarHtml(name, p.avatarUrl, `lg ${avCls}`)}
                   </div>
                   <span class="lb-rank-cell rank-${p.rank}">${p.rank === 1 ? '1 место' : p.rank === 2 ? '2 место' : '3 место'}</span>
                   <div class="lb-podium-name" title="${esc(name)}">${esc(name)}${p.isMe ? ' <span class="chip blue">Вы</span>' : ''}</div>
@@ -2660,7 +2831,7 @@
                       </td>
                       <td>
                         <div class="lb-user-cell">
-                          <div class="user-avatar ${avCls}">${esc((name || '?').charAt(0).toUpperCase())}</div>
+                          ${renderAvatarHtml(name, r.avatarUrl, avCls)}
                           <b>${esc(name)}</b>
                           ${r.isMe ? '<span class="chip blue">Вы</span>' : ''}
                           ${r.isAdmin ? '<span class="chip amber">Админ</span>' : ''}
@@ -2778,7 +2949,12 @@
               <tbody>
                 ${filtered.length ? filtered.map(u => `
                   <tr>
-                    <td><b>${esc(safeDisplayName(u.displayName))}</b></td>
+                    <td>
+                      <div class="lb-user-cell">
+                        ${renderAvatarHtml(safeDisplayName(u.displayName), u.avatarUrl, u.role === 'admin' ? 'admin' : '')}
+                        <b>${esc(safeDisplayName(u.displayName))}</b>
+                      </div>
+                    </td>
                     <td><span class="chip ${u.role === 'admin' ? 'amber' : ''}">${u.role === 'admin' ? 'Админ' : 'Ученик'}</span></td>
                     <td><span class="chip ${u.readiness.overall >= 75 ? 'green' : u.readiness.overall >= 45 ? 'amber' : 'red'}">${u.readiness.overall}%</span></td>
                     <td class="mono">${u.readiness.covered}/${u.readiness.totalTheory}</td>
@@ -2790,6 +2966,7 @@
                       <div class="row-wrap" style="gap:5px">
                         <button class="btn btn-sm" data-adm-view="${esc(u.key)}">${ui.adminExpandedKey === u.key ? 'Скрыть' : 'Подробнее'}</button>
                         <button class="btn btn-sm" data-adm-pass="${esc(u.key)}">Пароль</button>
+                        ${u.avatarUrl ? `<button class="btn btn-sm" data-adm-clr-av="${esc(u.key)}" title="Удалить аватарку">Сброс фото</button>` : ''}
                         ${u.role !== 'admin' ? `<button class="btn btn-sm btn-danger" data-adm-del="${esc(u.key)}">Удалить</button>` : ''}
                       </div>
                     </td>
@@ -2957,6 +3134,23 @@
       if (!res.ok) toast(res.error, 4500);
       else toast('Пароль обновлён');
     });
+    $$('[data-adm-clr-av]', root).forEach(b => b.onclick = async () => {
+      const k = b.dataset.admClrAv;
+      const target = allUsers.find(x => x.key === k);
+      if (!target) return;
+      if (!confirm(`Сбросить аватарку пользователя «${safeDisplayName(target.displayName)}»?`)) return;
+      const res = await Store.adminClearAvatar(target.id);
+      if (!res.ok) toast(res.error, 4500);
+      else {
+        if (currentUserIsTarget(target.id)) syncSidebarUser();
+        toast('Аватарка сброшена');
+        render();
+      }
+    });
+    function currentUserIsTarget(id) {
+      const cu = Store.getUser();
+      return !!(cu && cu.id === id);
+    }
     $$('[data-adm-del]', root).forEach(b => b.onclick = async () => {
       const k = b.dataset.admDel;
       const target = allUsers.find(x => x.key === k);

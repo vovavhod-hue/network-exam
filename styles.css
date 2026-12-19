@@ -2589,3 +2589,80 @@ table.data-table tbody tr:hover td {
     padding: 14px;
   }
 }
+
+/* ===== Avatars (photo upload + presets) ===== */
+.user-avatar {
+  overflow: hidden;
+  position: relative;
+}
+
+.user-avatar.has-photo {
+  background: var(--surface-2);
+}
+
+.user-avatar .avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.user-avatar.has-preset {
+  font-size: 18px;
+  line-height: 1;
+}
+
+.user-avatar.lg.has-preset {
+  font-size: 29px;
+}
+
+.user-avatar.gold.has-photo,
+.user-avatar.gold.has-preset {
+  box-shadow: 0 0 0 3px #f59e0b, 0 6px 18px rgba(245, 158, 11, 0.4);
+}
+
+.user-avatar.silver.has-photo,
+.user-avatar.silver.has-preset {
+  box-shadow: 0 0 0 3px #94a3b8;
+}
+
+.user-avatar.bronze.has-photo,
+.user-avatar.bronze.has-preset {
+  box-shadow: 0 0 0 3px #b45309;
+}
+
+.avatar-picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+}
+
+.avatar-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.avatar-preset-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  font-size: 19px;
+  line-height: 1;
+  transition: transform 0.14s, border-color 0.14s, box-shadow 0.14s;
+  padding: 0;
+}
+
+.avatar-preset-btn:hover {
+  transform: scale(1.08);
+}
+
+.avatar-preset-btn.active {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}

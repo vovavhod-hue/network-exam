@@ -124,6 +124,25 @@
     return isBadNickname(masked) ? '***' : masked;
   }
 
+  const AVATAR_PRESETS = [
+    { id: 'preset:net', emoji: '🌐', label: 'Сеть', bg: 'linear-gradient(135deg, #2563eb, #0ea5e9)' },
+    { id: 'preset:sat', emoji: '🛰️', label: 'Спутник', bg: 'linear-gradient(135deg, #4f46e5, #06b6d4)' },
+    { id: 'preset:shield', emoji: '🛡️', label: 'Защита', bg: 'linear-gradient(135deg, #059669, #10b981)' },
+    { id: 'preset:bolt', emoji: '⚡', label: 'Молния', bg: 'linear-gradient(135deg, #d97706, #facc15)' },
+    { id: 'preset:brain', emoji: '🧠', label: 'Мозг', bg: 'linear-gradient(135deg, #db2777, #a855f7)' },
+    { id: 'preset:rocket', emoji: '🚀', label: 'Ракета', bg: 'linear-gradient(135deg, #ea580c, #ef4444)' },
+    { id: 'preset:fox', emoji: '🦊', label: 'Лиса', bg: 'linear-gradient(135deg, #f97316, #fb923c)' },
+    { id: 'preset:cat', emoji: '🐱', label: 'Кот', bg: 'linear-gradient(135deg, #64748b, #94a3b8)' }
+  ];
+
+  function sanitizeAvatarUrl(raw) {
+    if (!raw) return null;
+    const s = String(raw).trim();
+    if (/^preset:(net|sat|shield|bolt|brain|rocket|fox|cat)$/.test(s)) return s;
+    if (s.length <= 45000 && /^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(s)) return s;
+    return null;
+  }
+
   function normUserKey(name) {
     return String(name || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
   }
@@ -527,7 +546,7 @@
   }
 
   async function fetchSingleProfileEmbedded(userId, accessToken, timeouts) {
-    const q = `profiles?select=id,username_key,display_name,role,created_at,last_login_at,user_progress(data,updated_at)&id=eq.${encodeURIComponent(userId)}`;
+    const q = `profiles?select=id,username_key,display_name,avatar_url,role,created_at,last_login_at,user_progress(data,updated_at)&id=eq.${encodeURIComponent(userId)}`;
     const res = await restFetch(q, { method: 'GET' }, {
       token: accessToken,
       timeouts: timeouts || [3500, 5000, 7000],
@@ -573,6 +592,7 @@
       id: profile.id,
       key: profile.username_key,
       displayName: profile.display_name,
+      avatarUrl: sanitizeAvatarUrl(profile.avatar_url),
       role: isAdminFlag ? 'admin' : profile.role,
       createdAt: profile.created_at,
       lastLoginAt: profile.last_login_at,
@@ -970,6 +990,60 @@
     return { ok: true, user: currentUser };
   }
 
+  async function updateAvatar(avatarUrl) {
+    if (!sb || !currentUser) return { ok: false, error: 'Нет активного профиля.' };
+    const clean = sanitizeAvatarUrl(avatarUrl);
+    if (avatarUrl && !clean) {
+      return { ok: false, error: 'Неподдерживаемый формат или размер аватарки (макс. ~32 КБ после сжатия).' };
+    }
+    let res;
+    try {
+      res = await restFetch(`profiles?id=eq.${encodeURIComponent(currentUser.id)}`, {
+        method: 'PATCH',
+        headers: { 'Prefer': 'return=minimal' },
+        body: JSON.stringify({ avatar_url: clean })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут сохранения аватарки.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) {
+      return { ok: false, error: parseRestError(res, 'Не удалось сохранить аватарку') };
+    }
+    currentUser.avatarUrl = clean;
+    leaderboardCache = leaderboardCache.map(r => r.isMe ? Object.assign({}, r, { avatarUrl: clean }) : r);
+    adminUsersCache = adminUsersCache.map(u => u.id === currentUser.id ? Object.assign({}, u, { avatarUrl: clean }) : u);
+    notifyLeaderboard();
+    notifyAdmin();
+    return { ok: true, avatarUrl: clean };
+  }
+
+  async function adminClearAvatar(userId) {
+    if (!isAdmin()) return { ok: false, error: 'Недостаточно прав.' };
+    if (!userId) return { ok: false, error: 'Не указан пользователь.' };
+    let res;
+    try {
+      res = await restFetch('rpc/admin_clear_avatar', {
+        method: 'POST',
+        body: JSON.stringify({ target_user_id: userId })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут сброса аватарки.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось сбросить аватарку') };
+    adminUsersCache = adminUsersCache.map(u => u.id === userId ? Object.assign({}, u, { avatarUrl: null }) : u);
+    if (currentUser && currentUser.id === userId) currentUser.avatarUrl = null;
+    notifyAdmin();
+    return { ok: true };
+  }
+
   // ===== Feedback API (user -> admin messages + admin replies) =====
   function fbSeenStorageKey() {
     return currentUser ? `net_exam_fb_seen_${currentUser.id}` : '';
@@ -1218,6 +1292,7 @@
           id: p.id,
           key: p.username_key,
           displayName: p.display_name,
+          avatarUrl: sanitizeAvatarUrl(p.avatar_url),
           role: p.role,
           createdAt: p.created_at,
           lastLoginAt: p.last_login_at,
@@ -1228,7 +1303,7 @@
       });
 
       const prevMap = new Map(adminUsersCache.map(u => [u.id, u]));
-      const qFull = 'profiles?select=id,username_key,display_name,role,created_at,last_login_at,user_progress(data,updated_at)&order=created_at.asc';
+      const qFull = 'profiles?select=id,username_key,display_name,avatar_url,role,created_at,last_login_at,user_progress(data,updated_at)&order=created_at.asc';
       let res;
       try {
         res = await restFetch(qFull, { method: 'GET' }, {
@@ -1309,6 +1384,7 @@
       leaderboardCache = rows.map(r => ({
         rank: Number(r.rank) || 0,
         displayName: censorNickname(r.display_name || 'Участник'),
+        avatarUrl: sanitizeAvatarUrl(r.avatar_url),
         isAdmin: !!r.is_admin,
         isMe: !!r.is_me,
         overall: Number(r.overall) || 0,
@@ -1482,6 +1558,11 @@
     logout,
     changePassword,
     changeNickname,
+    // Avatars
+    AVATAR_PRESETS,
+    sanitizeAvatarUrl,
+    updateAvatar,
+    adminClearAvatar,
     // Feedback
     getMyFeedback: () => feedbackMineCache.slice(),
     isMyFeedbackLoading: () => feedbackMineLoading,
