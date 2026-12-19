@@ -45,6 +45,82 @@
       && !(d.randomPracticalCount > 0);
   }
 
+  // ===== Nickname censorship (RU + EN + homoglyphs + leetspeak, mirrors Postgres constraint) =====
+  const VISUAL_LAT_TO_CYR = {
+    a: 'а', b: 'в', c: 'с', e: 'е', h: 'н', k: 'к', m: 'м', o: 'о', p: 'р', t: 'т', x: 'х', y: 'у',
+    '0': 'о', '1': 'и', '3': 'з', '4': 'ч', '6': 'б', '@': 'а', '$': 'с', 'ё': 'е'
+  };
+  const DIGIT_TO_LAT = { '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's', '6': 'b', '@': 'a', '$': 's' };
+  const BAD_CYR_SUBSTR = /(хуй|хуя|хуе|хуи|хую|поху|наху|ахуе|охуе|пизд|пздц|сучк|сучар|сучонок|сучий|пидор|пидар|пидри|педик|педераст|мудак|мудил|мудень|мудозв|гандон|гондон|залуп|шлюх|шлюш|дрочил|дрочун|дрочк|дрочить|уеб|выеб|заеб|наеб|поеб|проеб|отъеб|съеб|разъеб|объеб|доеб|приеб|въеб|долбоеб|долбаеб|мозгоеб|ебтвою|ублюд|мраз|пиздабол|нигер|гитлер|нацист|фашист|сперм|минет|жоп|говн|дебил|кретин|рукожоп)/;
+  const BAD_CYR_WORD = /(^|[^а-я])(бля|блять|блядь|блядск|блядств|блядин|бляди|бляц|сука|суки|суку|суке|сукой|ебан|ебат|ебал|ебаш|ебать|ебнут|ебну|ебуч|ебун|еблан|ебло|еблив|ебыр|еб|еби|ебись|ебите|ебем|ебет|хул|хер|хрен|манда|манду|манды|манде|мандой|лох|даун|тварь|твари|гнида|гниды|шваль|чурка|чурки|хач|хачи|хохол|хохлы|кацап|жид|жиды|негр|негры|пидр|долбо|анальн|анал)(?=$|[^а-я])/;
+  const BAD_CYR_PREFIX = /(^|[^а-я])(блят|бляд|бляц|ебан|ебат|ебал|ебаш|ебнут|ебну|ебуч|ебун|еблан|ебло|еблив|ебыр)/;
+  const BAD_LAT_SUBSTR = /(fuck|shit|bitch|cunt|niger|niga|fagot|whore|slut|ashole|dickhead|cocksuck|motherfuck|bastard|retard|hitler|nazi|blowjob|porn|kike|chink|pizd|blyat|blyad|xuy|huy|ebat|eblan|pidor|pidar|mudak|gandon|zalupa|shlyuh|govno)/;
+  const BAD_LAT_WORD = /(^|[^a-z])(dick|cock|pusy|fag|fags|penis|tit|tits|cum|sex|suka|cyka|blya|hui|huy|xui|xuy|pizda|loh|daun)(?=$|[^a-z])/;
+  const BAD_LAT_EXACT = /(^|[^a-z])(ass|asses)(?=$|[^a-z])/;
+
+  function stripInvisible(s) {
+    return String(s || '').replace(/[\u200B-\u200D\uFEFF\u00AD]/g, '');
+  }
+
+  function collapseRepeats(s) {
+    return s.replace(/(.)\1+/g, '$1');
+  }
+
+  function normCyrCensor(s) {
+    let out = '';
+    for (const ch of stripInvisible(s).toLowerCase()) out += VISUAL_LAT_TO_CYR[ch] || ch;
+    return out;
+  }
+
+  function normLatCensor(s) {
+    let out = '';
+    for (const ch of stripInvisible(s).toLowerCase()) out += DIGIT_TO_LAT[ch] || ch;
+    return out;
+  }
+
+  function isBadNicknameWord(tok) {
+    const cyr = normCyrCensor(tok);
+    const cyrNoRep = collapseRepeats(cyr.replace(/[^а-я]+/g, ''));
+    const lat = normLatCensor(tok);
+    const latNoRep = collapseRepeats(lat.replace(/[^a-z]+/g, ''));
+    if (cyrNoRep && (BAD_CYR_SUBSTR.test(cyrNoRep) || BAD_CYR_WORD.test(cyrNoRep) || BAD_CYR_PREFIX.test(cyrNoRep))) return true;
+    if (latNoRep && (BAD_LAT_SUBSTR.test(latNoRep) || BAD_LAT_WORD.test(latNoRep))) return true;
+    if (BAD_LAT_EXACT.test(lat)) return true;
+    return false;
+  }
+
+  function isBadNickname(name) {
+    const raw = stripInvisible(name);
+    const cyr = normCyrCensor(raw);
+    const cyrTokens = cyr.split(/[^а-я]+/).filter(Boolean).map(collapseRepeats).join(' ');
+    const cyrFlat = collapseRepeats(cyr.replace(/[^а-я]+/g, ''));
+    const lat = normLatCensor(raw);
+    const latTokens = lat.split(/[^a-z]+/).filter(Boolean).map(collapseRepeats).join(' ');
+    const latFlat = collapseRepeats(lat.replace(/[^a-z]+/g, ''));
+
+    const spaced = raw.toLowerCase().replace(/[^a-zа-яё0-9@$]+/gi, ' ').trim();
+    const isSingleCharRun = /^(?:[a-zа-яё0-9@$]\s+){2,}[a-zа-яё0-9@$]$/i.test(spaced);
+    const hasDotted = /([a-zа-яё0-9@$][._\-*+]){2,}[a-zа-яё0-9@$]/i.test(raw);
+
+    if (BAD_CYR_SUBSTR.test(cyrTokens) || BAD_CYR_SUBSTR.test(cyrFlat)) return true;
+    if (BAD_CYR_WORD.test(cyrTokens) || BAD_CYR_PREFIX.test(cyrTokens)) return true;
+    if (isSingleCharRun && (BAD_CYR_WORD.test(cyrFlat) || BAD_CYR_PREFIX.test(cyrFlat))) return true;
+    if (hasDotted && (BAD_CYR_WORD.test(cyrFlat) || BAD_CYR_PREFIX.test(cyrFlat) || BAD_LAT_WORD.test(latFlat))) return true;
+    if (BAD_LAT_SUBSTR.test(latTokens) || BAD_LAT_SUBSTR.test(latFlat)) return true;
+    if (BAD_LAT_WORD.test(latTokens)) return true;
+    if (BAD_LAT_EXACT.test(lat)) return true;
+    if (isSingleCharRun && BAD_LAT_WORD.test(latFlat)) return true;
+    return false;
+  }
+
+  function censorNickname(name) {
+    const s = stripInvisible(name).trim().replace(/\s+/g, ' ');
+    if (!s) return '';
+    if (!isBadNickname(s)) return s;
+    const masked = s.split(/\s+/).map(p => isBadNicknameWord(p) ? '***' : p).join(' ');
+    return isBadNickname(masked) ? '***' : masked;
+  }
+
   function normUserKey(name) {
     return String(name || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
   }
@@ -201,6 +277,10 @@
   let adminRefreshPromise = null;
   let adminLoading = false;
   let adminError = '';
+  let leaderboardCache = [];
+  let leaderboardPromise = null;
+  let leaderboardLoading = false;
+  let leaderboardError = '';
   let authEpoch = 0;
   let syncTimer = null;
   let syncInFlight = false;
@@ -209,9 +289,14 @@
   let syncListeners = [];
   let hydrateListeners = [];
   let adminListeners = [];
+  let leaderboardListeners = [];
 
   function notifyAdmin() {
     adminListeners.forEach(fn => { try { fn(adminUsersCache.slice(), adminLoading, adminError); } catch (e) {} });
+  }
+
+  function notifyLeaderboard() {
+    leaderboardListeners.forEach(fn => { try { fn(leaderboardCache.slice(), leaderboardLoading, leaderboardError); } catch (e) {} });
   }
 
   if (sb && sb.auth && sb.auth.onAuthStateChange) {
@@ -684,6 +769,9 @@
     if (displayName.length < 2 || displayName.length > 32) {
       return { ok: false, error: 'Имя должно быть от 2 до 32 символов.' };
     }
+    if (isBadNickname(displayName)) {
+      return { ok: false, error: 'Недопустимое имя пользователя — уберите нецензурные выражения.' };
+    }
     if (String(password || '').length < 6) {
       return { ok: false, error: 'Пароль должен быть минимум 6 символов.' };
     }
@@ -728,6 +816,10 @@
     adminRefreshPromise = null;
     adminLoading = false;
     adminError = '';
+    leaderboardCache = [];
+    leaderboardPromise = null;
+    leaderboardLoading = false;
+    leaderboardError = '';
     if (sb) {
       // Локальный выход с ограничением по времени + гарантированная очистка токена
       try { await Promise.race([sb.auth.signOut({ scope: 'local' }), sleep(1200)]); } catch (e) {}
@@ -837,8 +929,73 @@
     }
   }
 
+  // ===== Leaderboard API (server-side SECURITY DEFINER RPC, zero PII leak) =====
+  async function refreshLeaderboard() {
+    if (!sb || !currentUser) {
+      leaderboardCache = [];
+      leaderboardLoading = false;
+      leaderboardError = '';
+      return [];
+    }
+    if (leaderboardPromise) return leaderboardPromise;
+
+    const myEpoch = authEpoch;
+    leaderboardLoading = true;
+    leaderboardError = '';
+    notifyLeaderboard();
+    leaderboardPromise = (async () => {
+      const res = await restFetch('rpc/get_leaderboard', {
+        method: 'POST',
+        body: '{}'
+      }, {
+        timeouts: [4000, 6000, 9000],
+        timeoutMsg: 'Таймаут загрузки таблицы лидеров'
+      });
+      if (!res.ok) {
+        throw new Error(parseRestError(res, 'Ошибка загрузки таблицы лидеров'));
+      }
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !currentUser) return [];
+
+      leaderboardCache = rows.map(r => ({
+        rank: Number(r.rank) || 0,
+        displayName: censorNickname(r.display_name || 'Участник'),
+        isAdmin: !!r.is_admin,
+        isMe: !!r.is_me,
+        overall: Number(r.overall) || 0,
+        theoryPct: Number(r.theory_pct) || 0,
+        covered: Number(r.covered) || 0,
+        practicalSolved: Number(r.practical_solved) || 0,
+        cliSolved: Number(r.cli_solved) || 0,
+        fcKnown: Number(r.fc_known) || 0,
+        examsCount: Number(r.exams_count) || 0,
+        bestExamPct: r.best_exam_pct === null || r.best_exam_pct === undefined ? null : Number(r.best_exam_pct),
+        randomPracticalCount: Number(r.random_practical_count) || 0,
+        updatedAt: r.updated_at || null
+      }));
+      leaderboardError = '';
+      return leaderboardCache;
+    })();
+
+    try {
+      return await leaderboardPromise;
+    } catch (err) {
+      if (myEpoch === authEpoch) {
+        leaderboardError = err && err.message ? err.message : 'Ошибка загрузки таблицы лидеров';
+      }
+      throw err;
+    } finally {
+      leaderboardPromise = null;
+      leaderboardLoading = false;
+      notifyLeaderboard();
+    }
+  }
+
   async function adminCreateUser(username, password) {
     if (!isAdmin()) return { ok: false, error: 'Недостаточно прав.' };
+    if (isBadNickname(username)) {
+      return { ok: false, error: 'Недопустимое имя пользователя — уберите нецензурные выражения.' };
+    }
     const res = await callEdgeFunction({ action: 'admin_create_user', username, password }, true);
     if (!res.ok) return res;
     await adminRefreshUsers();
@@ -975,6 +1132,14 @@
     register,
     logout,
     changePassword,
+    // Leaderboard & nickname filter
+    isBadNickname,
+    censorNickname,
+    getLeaderboard: () => leaderboardCache.slice(),
+    refreshLeaderboard,
+    isLeaderboardLoading: () => leaderboardLoading,
+    getLeaderboardError: () => leaderboardError,
+    onLeaderboardChange: fn => { leaderboardListeners.push(fn); },
     // Admin
     adminListUsers: () => adminUsersCache.slice(),
     adminRefreshUsers,

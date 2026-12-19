@@ -51,6 +51,7 @@
     cli: { title: 'CLI-тренажёр (Cisco IOS)', sub: 'Пошаговая сборка и ручной ввод команд для Q7, Q8, Q11, Q14, Q15, Q18, Q19' },
     flashcards: { title: 'Карточки для запоминания', sub: '49 быстрых карточек: порты, OSI, AD, STP, формулы и команды' },
     cheatsheet: { title: 'Шпаргалка к экзамену', sub: 'Компактные сводные таблицы (удобно распечатать или сохранить в PDF)' },
+    leaderboard: { title: 'Таблица лидеров', sub: 'Рейтинг участников по общей готовности — первому месту достаётся корона' },
     quiz: { title: 'Тест-разминка (опционально)', sub: 'На экзамене теста нет — используйте для быстрой проверки терминов и портов' },
     profile: { title: 'Мой профиль и статистика', sub: 'Личная успеваемость, история билетов, смена пароля и резервная копия прогресса' },
     admin: { title: 'Панель администратора', sub: 'Просмотр пользователей, их готовности, статистики и управление аккаунтами' }
@@ -168,18 +169,27 @@
     rebuildFcList(false);
   }
 
+  function safeDisplayName(name) {
+    return (Store.censorNickname ? Store.censorNickname(name) : String(name || ''));
+  }
+
+  function crownIconSvg(cls = 'sm') {
+    return `<span class="lb-crown-icon ${cls}" aria-hidden="true" title="Лидер рейтинга"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 18h18l-1.35-10.2-4.65 4.2L12 5l-3 7-4.65-4.2L3 18zm1 2.2h16v1.8H4v-1.8z"/></svg></span>`;
+  }
+
   function syncSidebarUser() {
     const u = Store.getUser();
     const navAdmin = $('#navAdmin');
     if (navAdmin) navAdmin.hidden = !Store.isAdmin();
     if (!u) return;
+    const shownName = safeDisplayName(u.displayName);
     const av = $('#suAvatar');
     if (av) {
-      av.textContent = (u.displayName || '?').trim().charAt(0).toUpperCase();
+      av.textContent = (shownName || '?').trim().charAt(0).toUpperCase();
       av.classList.toggle('admin', u.role === 'admin');
     }
     const nm = $('#suName');
-    if (nm) nm.textContent = u.displayName;
+    if (nm) nm.textContent = shownName;
     const rl = $('#suRole');
     if (rl) rl.textContent = u.role === 'admin' ? 'Администратор' : 'Ученик';
   }
@@ -299,6 +309,11 @@
         .then(() => { if (currentView === 'admin') render(); })
         .catch(() => { if (currentView === 'admin') render(); });
     }
+    if (view === 'leaderboard' && Store.refreshLeaderboard) {
+      Store.refreshLeaderboard()
+        .then(() => { if (currentView === 'leaderboard') render(); })
+        .catch(() => { if (currentView === 'leaderboard') render(); });
+    }
   }
 
   function closeMobileMenu() {
@@ -340,7 +355,7 @@
         <form id="authForm" class="stack-12" autocomplete="off">
           <div class="field">
             <label for="authUser">Имя пользователя</label>
-            <input id="authUser" class="input" type="text" placeholder="Например: Алексей" maxlength="32" required autofocus />
+            <input id="authUser" class="input" type="text" placeholder="${isReg ? 'Имя без мата (2–32 символа)' : 'Например: Алексей'}" maxlength="32" required autofocus />
           </div>
           <div class="field">
             <label for="authPass">Пароль</label>
@@ -433,6 +448,7 @@
     else if (currentView === 'cli') renderCli(root);
     else if (currentView === 'flashcards') renderFlashcards(root);
     else if (currentView === 'cheatsheet') renderCheatsheet(root);
+    else if (currentView === 'leaderboard') renderLeaderboard(root);
     else if (currentView === 'exam') renderExam(root);
     else if (currentView === 'profile') renderProfile(root);
     else if (currentView === 'admin') {
@@ -2164,15 +2180,16 @@
     });
 
     const history = data.examHistory || [];
+    const shownName = safeDisplayName(u.displayName);
     root.innerHTML = `
       <div class="stack-16">
         <div class="card">
           <div class="profile-hero">
             <div class="profile-id">
-              <div class="user-avatar lg ${u.role === 'admin' ? 'admin' : ''}">${esc((u.displayName || '?').charAt(0).toUpperCase())}</div>
+              <div class="user-avatar lg ${u.role === 'admin' ? 'admin' : ''}">${esc((shownName || '?').charAt(0).toUpperCase())}</div>
               <div>
                 <div class="row-wrap">
-                  <h2>${esc(u.displayName)}</h2>
+                  <h2>${esc(shownName)}</h2>
                   <span class="chip ${u.role === 'admin' ? 'amber' : 'blue'}">${u.role === 'admin' ? 'Администратор' : 'Ученик'}</span>
                 </div>
                 <div class="text-sm text-soft">Создан: ${esc(fmtDate(u.createdAt))} · Последний вход: ${esc(fmtDate(u.lastLoginAt))}</div>
@@ -2311,6 +2328,163 @@
   }
 
   // =========================================================
+  // 9b. LEADERBOARD
+  // =========================================================
+  function renderLeaderboard(root) {
+    const rows = Store.getLeaderboard ? Store.getLeaderboard() : [];
+    const loading = Store.isLeaderboardLoading ? Store.isLeaderboardLoading() : false;
+    const err = Store.getLeaderboardError ? Store.getLeaderboardError() : '';
+    const me = rows.find(r => r.isMe) || null;
+    const leader = rows[0] || null;
+    const hasActiveLeader = !!(leader && leader.overall > 0);
+    const totalTheory = (THEORY_DATA || []).length || 22;
+    const totalPractical = (PRACTICAL_DATA && PRACTICAL_DATA.problems ? PRACTICAL_DATA.problems.length : 6);
+    const totalCli = (CLI_LABS || []).length || 7;
+    const totalFc = (FLASHCARDS_DATA || []).length || 49;
+
+    const podiumRows = hasActiveLeader ? rows.filter(r => r.rank <= 3) : [];
+    const gapToFirst = (me && leader && !me.isMe) ? Math.max(0, leader.overall - me.overall) : 0;
+
+    let heroSub = 'Загружаем рейтинг участников…';
+    if (rows.length && me) {
+      if (me.rank === 1 && hasActiveLeader) {
+        heroSub = `Вы на 1-м месте с результатом ${me.overall}% — корона ваша!`;
+      } else if (hasActiveLeader) {
+        heroSub = `Ваше место: #${me.rank} из ${rows.length} · ${me.overall}% (до 1-го места: +${gapToFirst}%)`;
+      } else {
+        heroSub = 'Пока никто не набрал баллов — пройдите первую тему или билет, чтобы забрать корону!';
+      }
+    } else if (rows.length) {
+      heroSub = `Участников в рейтинге: ${rows.length}`;
+    } else if (err) {
+      heroSub = 'Не удалось загрузить таблицу лидеров.';
+    }
+
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card">
+          <div class="lb-hero">
+            <div class="lb-hero-main">
+              ${crownIconSvg('lg')}
+              <div>
+                <h2 style="margin:0 0 4px">Рейтинг студентов</h2>
+                <div class="text-sm text-soft">${esc(heroSub)}</div>
+              </div>
+            </div>
+            <div class="row-wrap">
+              <button class="btn btn-sm" id="lbRefreshBtn" ${loading ? 'disabled' : ''}>${loading ? 'Обновляем…' : 'Обновить'}</button>
+            </div>
+          </div>
+        </div>
+
+        ${err && rows.length ? `<div class="result-box bad">${esc(err)}</div>` : ''}
+
+        ${podiumRows.length ? `
+          <div class="lb-podium">
+            ${podiumRows.map(p => {
+              const name = safeDisplayName(p.displayName);
+              const avCls = p.rank === 1 ? 'gold' : p.rank === 2 ? 'silver' : 'bronze';
+              return `
+                <div class="lb-podium-card place-${p.rank} ${p.isMe ? 'is-me' : ''}">
+                  ${p.rank === 1 ? `<div class="lb-podium-crown">${crownIconSvg('lg')}</div>` : ''}
+                  <div class="lb-avatar-wrap">
+                    <div class="user-avatar lg ${avCls}">${esc((name || '?').charAt(0).toUpperCase())}</div>
+                  </div>
+                  <span class="lb-rank-cell rank-${p.rank}">${p.rank === 1 ? '1 место' : p.rank === 2 ? '2 место' : '3 место'}</span>
+                  <div class="lb-podium-name" title="${esc(name)}">${esc(name)}${p.isMe ? ' <span class="chip blue">Вы</span>' : ''}</div>
+                  <div class="lb-podium-score">${p.overall}%</div>
+                  <div class="lb-podium-meta">Темы ${p.covered}/${totalTheory} · Подсети ${p.practicalSolved}/${totalPractical} · CLI ${p.cliSolved}/${totalCli}</div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        ` : ''}
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Общая таблица (${rows.length})</h3>
+              <p class="card-subtitle">Сортировка по общей готовности (теория 65% + подсети 25% + CLI 10%), далее — по билетам и практике</p>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Место</th>
+                  <th>Участник</th>
+                  <th>Готовность</th>
+                  <th>Темы</th>
+                  <th>Подсети</th>
+                  <th>CLI</th>
+                  <th>Карточки</th>
+                  <th>Билеты</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rows.length ? rows.map(r => {
+                  const name = safeDisplayName(r.displayName);
+                  const isFirst = r.rank === 1 && hasActiveLeader;
+                  const rankCls = isFirst ? 'rank-1' : r.rank === 2 && r.overall > 0 ? 'rank-2' : r.rank === 3 && r.overall > 0 ? 'rank-3' : '';
+                  const avCls = isFirst ? 'gold' : r.rank === 2 && r.overall > 0 ? 'silver' : r.rank === 3 && r.overall > 0 ? 'bronze' : r.isAdmin ? 'admin' : '';
+                  const barCls = r.overall >= 75 ? 'good' : r.overall >= 45 ? 'mid' : r.overall > 0 ? 'low' : '';
+                  return `
+                    <tr class="${isFirst ? 'lb-row-first' : ''} ${r.isMe ? 'lb-row-me' : ''}">
+                      <td>
+                        <span class="lb-rank-cell ${rankCls}">
+                          ${isFirst ? crownIconSvg('sm') : ''}
+                          <span>#${r.rank}</span>
+                        </span>
+                      </td>
+                      <td>
+                        <div class="lb-user-cell">
+                          <div class="user-avatar ${avCls}">${esc((name || '?').charAt(0).toUpperCase())}</div>
+                          <b>${esc(name)}</b>
+                          ${r.isMe ? '<span class="chip blue">Вы</span>' : ''}
+                          ${r.isAdmin ? '<span class="chip amber">Админ</span>' : ''}
+                        </div>
+                      </td>
+                      <td>
+                        <div class="lb-progress-cell">
+                          <div class="progress-track"><div class="progress-fill ${barCls}" style="width:${r.overall}%"></div></div>
+                          <span class="mono" style="min-width:36px; text-align:right"><b>${r.overall}%</b></span>
+                        </div>
+                      </td>
+                      <td class="mono">${r.covered}/${totalTheory}</td>
+                      <td class="mono">${r.practicalSolved}/${totalPractical}</td>
+                      <td class="mono">${r.cliSolved}/${totalCli}</td>
+                      <td class="mono">${r.fcKnown}/${totalFc}</td>
+                      <td class="mono">${r.examsCount}${r.bestExamPct !== null ? ` (${r.bestExamPct}%)` : ''}</td>
+                    </tr>
+                  `;
+                }).join('') : `<tr><td colspan="8" class="text-soft" style="text-align:center; padding:18px">${
+                  loading
+                    ? 'Загрузка таблицы лидеров…'
+                    : err
+                      ? `Не удалось загрузить: ${esc(err)}. Нажмите «Обновить» или проверьте соединение.`
+                      : 'Загрузка таблицы лидеров…'
+                }</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+          <div class="text-sm text-soft mt-12">Личные конспекты и ответы скрыты — в рейтинге отображается только итоговый прогресс. Нецензурные никнеймы запрещены при регистрации и скрываются звёздочками.</div>
+        </div>
+      </div>
+    `;
+
+    $('#lbRefreshBtn').onclick = async () => {
+      try {
+        await Store.refreshLeaderboard();
+        toast('Таблица лидеров обновлена');
+      } catch (e) {
+        toast(e && e.message ? e.message : 'Ошибка обновления', 4500);
+      }
+      if (currentView === 'leaderboard') render();
+    };
+  }
+
+  // =========================================================
   // 10. ADMIN PANEL
   // =========================================================
   function renderAdmin(root) {
@@ -2378,7 +2552,7 @@
               <tbody>
                 ${filtered.length ? filtered.map(u => `
                   <tr>
-                    <td><b>${esc(u.displayName)}</b></td>
+                    <td><b>${esc(safeDisplayName(u.displayName))}</b></td>
                     <td><span class="chip ${u.role === 'admin' ? 'amber' : ''}">${u.role === 'admin' ? 'Админ' : 'Ученик'}</span></td>
                     <td><span class="chip ${u.readiness.overall >= 75 ? 'green' : u.readiness.overall >= 45 ? 'amber' : 'red'}">${u.readiness.overall}%</span></td>
                     <td class="mono">${u.readiness.covered}/${u.readiness.totalTheory}</td>
@@ -2544,6 +2718,11 @@
     if (Store.onAdminChange) {
       Store.onAdminChange(() => {
         if (currentView === 'admin' && Store.isAdmin()) render();
+      });
+    }
+    if (Store.onLeaderboardChange) {
+      Store.onLeaderboardChange(() => {
+        if (currentView === 'leaderboard') render();
       });
     }
     if (Store.onHydrate) {
