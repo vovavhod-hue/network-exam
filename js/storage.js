@@ -56,8 +56,136 @@
     return `u_${hex}@example.com`;
   }
 
+  function sleep(ms) {
+    return new Promise(r => setTimeout(r, ms));
+  }
+
+  function abortableFetch(input, init = {}, timeoutMs = 5000) {
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const onExtAbort = () => ctrl.abort();
+    if (init && init.signal) {
+      if (init.signal.aborted) ctrl.abort();
+      else init.signal.addEventListener('abort', onExtAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, timeoutMs);
+
+    const reqInit = Object.assign({ cache: 'no-store' }, init, { signal: ctrl.signal });
+    return fetch(input, reqInit).catch(err => {
+      if (timedOut) {
+        const te = new Error(`Таймаут ответа от Supabase (${Math.round(timeoutMs / 1000)} сек).`);
+        te.name = 'TimeoutError';
+        te.isTimeout = true;
+        throw te;
+      }
+      throw err;
+    }).finally(() => {
+      clearTimeout(timer);
+      if (init && init.signal) init.signal.removeEventListener('abort', onExtAbort);
+    });
+  }
+
+  // Полный fetch с таймаутом на ВЕСЬ ответ (включая чтение тела!), а не только на заголовки
+  async function fetchBodyOnce(url, init = {}, timeoutMs = 4000, timeoutMsg = 'Таймаут ответа от Supabase.') {
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, timeoutMs);
+    try {
+      const reqInit = Object.assign({ cache: 'no-store' }, init, { signal: ctrl.signal });
+      const res = await fetch(url, reqInit);
+      const text = await res.text();
+      return { ok: res.ok, status: res.status, text };
+    } catch (err) {
+      if (timedOut) {
+        const te = new Error(timeoutMsg);
+        te.name = 'TimeoutError';
+        te.isTimeout = true;
+        throw te;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function isAbortOrNetworkErr(err) {
+    if (!err) return false;
+    const msg = String(err.message || '');
+    return err.isTimeout
+      || err.name === 'AbortError'
+      || err.name === 'TimeoutError'
+      || err.name === 'TypeError'
+      || err.status === 0
+      || /fetch|network|timeout|таймаут|abort|failed to fetch|http2|reset/i.test(msg);
+  }
+
+  async function fetchBodyWithRetry(url, init = {}, opts = {}) {
+    const timeouts = Array.isArray(opts.timeouts) ? opts.timeouts : [3500, 5000, 7000];
+    const attempts = opts.attempts || timeouts.length;
+    const msg = opts.timeoutMsg || 'Таймаут ответа от Supabase.';
+    let lastErr = null;
+    for (let i = 0; i < attempts; i++) {
+      const tMs = timeouts[i] || timeouts[timeouts.length - 1];
+      // Чередуем пулы соединений (omit <-> same-origin) при повторе, чтобы обойти зависший HTTP/2-сокет
+      const reqInit = init.credentials
+        ? init
+        : Object.assign({}, init, { credentials: i % 2 === 0 ? 'omit' : 'same-origin' });
+      try {
+        const res = await fetchBodyOnce(url, reqInit, tMs, msg);
+        // Не повторяем при клиентских ошибках (400/401/403/404), повторяем при временных 502/503/504
+        if (res.status >= 502 && res.status <= 504 && i + 1 < attempts) {
+          if (opts.onRetry) { try { opts.onRetry(i + 2, attempts); } catch (e) {} }
+          await sleep(250);
+          continue;
+        }
+        return res;
+      } catch (e) {
+        lastErr = e;
+        if (i + 1 < attempts && isAbortOrNetworkErr(e)) {
+          if (opts.onRetry) { try { opts.onRetry(i + 2, attempts); } catch (e2) {} }
+          await sleep(250);
+          continue;
+        }
+        throw e;
+      }
+    }
+    throw lastErr || new Error(msg);
+  }
+
+  function tryParseJson(text) {
+    if (!text) return null;
+    try { return JSON.parse(text); } catch (e) { return null; }
+  }
+
+  function restHeaders(accessToken, extra = {}) {
+    const h = {
+      'apikey': SUPABASE_PUBLISHABLE_KEY,
+      'Content-Type': 'application/json'
+    };
+    if (accessToken) h['Authorization'] = `Bearer ${accessToken}`;
+    return Object.assign(h, extra);
+  }
+
+  function extractProgressRow(embedded) {
+    if (!embedded) return null;
+    if (Array.isArray(embedded)) return embedded[0] || null;
+    if (typeof embedded === 'object') return embedded;
+    return null;
+  }
+
+  const SUPABASE_AUTH_STORAGE_KEY = 'sb-tzsombyfgkioybzsdhsc-auth-token';
+
   const sb = (window.supabase && window.supabase.createClient)
     ? window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+        global: {
+          fetch: (input, init) => abortableFetch(input, init, 5000)
+        },
         auth: {
           persistSession: true,
           autoRefreshToken: true,
@@ -69,17 +197,51 @@
     : null;
 
   let currentUser = null; // { id, key, displayName, role, createdAt, lastLoginAt, data }
+  let currentAccessToken = '';
+  let progressHydrated = false;
+  let hydrateRetryTimer = null;
   let adminUsersCache = [];
+  let adminRefreshPromise = null;
+  let adminLoading = false;
+  let adminError = '';
   let authEpoch = 0;
   let syncTimer = null;
   let syncInFlight = false;
   let syncPending = false;
   let lastSyncError = null;
   let syncListeners = [];
+  let hydrateListeners = [];
+  let adminListeners = [];
+
+  function notifyAdmin() {
+    adminListeners.forEach(fn => { try { fn(adminUsersCache.slice(), adminLoading, adminError); } catch (e) {} });
+  }
+
+  if (sb && sb.auth && sb.auth.onAuthStateChange) {
+    sb.auth.onAuthStateChange((event, session) => {
+      // Только синхронное обновление токена — никаких DB-запросов внутри колбэка!
+      if (session && session.access_token) {
+        currentAccessToken = session.access_token;
+      } else if (event === 'SIGNED_OUT') {
+        currentAccessToken = '';
+      }
+    });
+  }
 
   function notifySync(status, err) {
     lastSyncError = err || null;
     syncListeners.forEach(fn => { try { fn(status, err); } catch (e) {} });
+  }
+
+  function notifyHydrate(user) {
+    hydrateListeners.forEach(fn => { try { fn(user); } catch (e) {} });
+  }
+
+  function clearHydrateRetry() {
+    if (hydrateRetryTimer) {
+      clearTimeout(hydrateRetryTimer);
+      hydrateRetryTimer = null;
+    }
   }
 
   function getTheme() {
@@ -127,86 +289,136 @@
     } catch (e) {}
   }
 
+  async function resolveFreshToken(overrideToken) {
+    if (overrideToken) return overrideToken;
+    if (currentAccessToken) return currentAccessToken;
+    if (!sb) return '';
+    try {
+      const { data: sessData } = await withTimeout(sb.auth.getSession(), 5000, 'Таймаут получения сессии.');
+      const t = sessData && sessData.session ? sessData.session.access_token : '';
+      if (t) currentAccessToken = t;
+      return t;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  async function refreshTokenOnce() {
+    if (!sb) return '';
+    try {
+      const { data, error } = await withTimeout(sb.auth.refreshSession(), 6000, 'Таймаут обновления сессии.');
+      if (!error && data && data.session && data.session.access_token) {
+        currentAccessToken = data.session.access_token;
+        return currentAccessToken;
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  async function restFetch(pathAndQuery, init = {}, opts = {}) {
+    let token = await resolveFreshToken(opts.token);
+    if (!token && !opts.allowAnon) {
+      throw new Error('Сессия истекла — войдите заново.');
+    }
+    const url = `${SUPABASE_URL}/rest/v1/${pathAndQuery}`;
+    const makeInit = tk => Object.assign({}, init, {
+      headers: restHeaders(tk, init.headers || {})
+    });
+    let res = await fetchBodyWithRetry(url, makeInit(token), opts);
+    if (res.status === 401 && !opts.noRefresh) {
+      const fresh = await refreshTokenOnce();
+      if (fresh) res = await fetchBodyWithRetry(url, makeInit(fresh), { timeouts: [4000], timeoutMsg: opts.timeoutMsg });
+    }
+    return res;
+  }
+
   async function callEdgeFunction(payload, requireAuth) {
     const headers = {
       'Content-Type': 'application/json',
       'apikey': SUPABASE_PUBLISHABLE_KEY
     };
     if (requireAuth) {
-      const { data: sessData } = await sb.auth.getSession();
-      const token = sessData && sessData.session ? sessData.session.access_token : '';
+      const token = await resolveFreshToken();
       if (!token) return { ok: false, error: 'Сессия истекла — войдите заново.' };
       headers['Authorization'] = `Bearer ${token}`;
     }
-    const res = await fetch(EDGE_FN_URL, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload)
-    });
-    let json = {};
-    try { json = await res.json(); } catch (e) {}
+    let res;
+    try {
+      res = await fetchBodyWithRetry(EDGE_FN_URL, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload)
+      }, { timeouts: [12000], attempts: 1, timeoutMsg: 'Сервер отвечает слишком долго (таймаут).' });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    const json = tryParseJson(res.text) || {};
     if (!res.ok || !json.ok) {
       return { ok: false, error: json.error || `Ошибка сервера (${res.status})` };
     }
     return json;
   }
 
-  async function withRetry(fn, attempts = 2, timeoutMs = 9000, msg = 'Таймаут ответа от Supabase.') {
-    let lastErr = null;
-    for (let i = 0; i < attempts; i++) {
-      try {
-        return await withTimeout(fn(), timeoutMs, msg);
-      } catch (e) {
-        lastErr = e;
-        if (i + 1 < attempts) await new Promise(r => setTimeout(r, 350));
-      }
-    }
-    throw lastErr;
+  function parseRestError(res, fallback) {
+    const body = tryParseJson(res.text);
+    if (body && (body.message || body.error)) return body.message || body.error;
+    return `${fallback} (${res.status})`;
   }
 
-  async function loadProfileAndData(authUser, expectedEpoch) {
-    // Параллельно загружаем профиль и прогресс с автоповтором при сбое HTTP/2
-    const [profRes, progRes] = await withRetry(
-      () => Promise.all([
-        sb
-          .from('profiles')
-          .select('id, username_key, display_name, role, created_at, last_login_at')
-          .eq('id', authUser.id)
-          .maybeSingle(),
-        sb
-          .from('user_progress')
-          .select('data, updated_at')
-          .eq('user_id', authUser.id)
-          .maybeSingle()
-      ]),
-      2,
-      8000,
-      'Таймаут загрузки профиля из Supabase.'
-    );
-
-    if (expectedEpoch !== undefined && expectedEpoch !== authEpoch) return null;
-
-    if (profRes.error || !profRes.data) {
-      throw new Error(profRes.error ? profRes.error.message : 'Профиль не найден в базе данных.');
+  async function upsertProgressRaw(userId, data, token) {
+    const res = await restFetch('user_progress?on_conflict=user_id', {
+      method: 'POST',
+      headers: { 'Prefer': 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({ user_id: userId, data })
+    }, { token, timeouts: [3500, 5000, 7000], timeoutMsg: 'Таймаут сохранения прогресса.' });
+    if (!res.ok) {
+      throw new Error(parseRestError(res, 'Ошибка сохранения прогресса'));
     }
-    if (progRes.error) throw new Error(progRes.error.message);
+  }
 
-    const profile = profRes.data;
-    let data = sanitizeData(progRes.data ? progRes.data.data : {});
+  async function fetchSingleProfileEmbedded(userId, accessToken, timeouts) {
+    const q = `profiles?select=id,username_key,display_name,role,created_at,last_login_at,user_progress(data,updated_at)&id=eq.${encodeURIComponent(userId)}`;
+    const res = await restFetch(q, { method: 'GET' }, {
+      token: accessToken,
+      timeouts: timeouts || [3500, 5000, 7000],
+      timeoutMsg: 'Таймаут загрузки профиля из Supabase.'
+    });
+    if (!res.ok) {
+      const err = new Error(parseRestError(res, 'Ошибка загрузки профиля'));
+      err.status = res.status;
+      throw err;
+    }
+    const rows = tryParseJson(res.text);
+    const profile = Array.isArray(rows) ? rows[0] : rows;
+    if (!profile) {
+      const err = new Error('Профиль не найден в базе данных.');
+      err.status = 404;
+      throw err;
+    }
+    return profile;
+  }
+
+  function applyCloudProfile(authUser, profile, accessToken) {
+    const progRow = extractProgressRow(profile.user_progress);
+    let data = sanitizeData(progRow ? progRow.data : {});
 
     // Однократный перенос старого локального прогресса в фоне, если облако ещё пустое
     if (isEmptyData(data)) {
       const legacy = readLegacyProgressFor(profile.username_key);
       if (legacy) {
         data = legacy;
-        sb.from('user_progress').upsert({ user_id: profile.id, data })
-          .then(({ error }) => { if (!error) clearLegacyMigrated(profile.username_key); })
+        upsertProgressRaw(profile.id, data, accessToken)
+          .then(() => clearLegacyMigrated(profile.username_key))
           .catch(() => {});
+      } else if (currentUser && currentUser.id === profile.id && !progressHydrated && !isEmptyData(currentUser.data)) {
+        data = sanitizeData(currentUser.data);
       }
     }
 
-    // Роль admin проверяется по серверному app_metadata и profiles.role
+    // Роль admin проверяется строго по серверному app_metadata и profiles.role
     const isAdminFlag = profile.role === 'admin' && (authUser.app_metadata && authUser.app_metadata.role === 'admin');
+    progressHydrated = true;
+    clearHydrateRetry();
     currentUser = {
       id: profile.id,
       key: profile.username_key,
@@ -226,8 +438,73 @@
     return currentUser;
   }
 
+  function buildFallbackUser(authUser, usernameHint) {
+    const key = normUserKey(usernameHint || (authUser.user_metadata && authUser.user_metadata.username_key) || (authUser.user_metadata && authUser.user_metadata.display_name) || 'Пользователь');
+    const displayName = String(
+      (authUser.user_metadata && authUser.user_metadata.display_name)
+      || usernameHint
+      || key
+    ).trim();
+    // Авторизация только по серверному app_metadata (user_metadata никогда не даёт прав admin!)
+    const isAdminFlag = !!(authUser.app_metadata && authUser.app_metadata.role === 'admin');
+    const legacy = readLegacyProgressFor(key);
+    return {
+      id: authUser.id,
+      key,
+      displayName,
+      role: isAdminFlag ? 'admin' : 'user',
+      createdAt: authUser.created_at || null,
+      lastLoginAt: authUser.last_sign_in_at || new Date().toISOString(),
+      data: legacy ? legacy : clone(DEFAULT_DATA)
+    };
+  }
+
+  function scheduleHydrateRetry(authUser, expectedEpoch, delayMs = 2000) {
+    clearHydrateRetry();
+    hydrateRetryTimer = setTimeout(async () => {
+      if (expectedEpoch !== authEpoch || !currentUser || progressHydrated) return;
+      try {
+        const profile = await fetchSingleProfileEmbedded(authUser.id, '');
+        if (expectedEpoch !== authEpoch) return;
+        applyCloudProfile(authUser, profile, '');
+        notifySync('saved');
+        notifyHydrate(currentUser);
+      } catch (e) {
+        if (expectedEpoch === authEpoch && !progressHydrated) {
+          scheduleHydrateRetry(authUser, expectedEpoch, Math.min(delayMs * 1.5, 8000));
+        }
+      }
+    }, delayMs);
+  }
+
+  async function loadProfileAndData(authUser, accessToken, expectedEpoch, opts = {}) {
+    if (accessToken) currentAccessToken = accessToken;
+    try {
+      const profile = await fetchSingleProfileEmbedded(authUser.id, accessToken, opts.timeouts);
+      if (expectedEpoch !== undefined && expectedEpoch !== authEpoch) return null;
+      return applyCloudProfile(authUser, profile, accessToken);
+    } catch (e) {
+      if (expectedEpoch !== undefined && expectedEpoch !== authEpoch) return null;
+      // Если авторизация прошла успешно (валидный JWT), а запрос профиля временно отвалился по сети —
+      // НЕ выбрасываем пользователя с фейковым «таймаутом», а пускаем внутрь и догружаем профиль в фоне!
+      if (opts.allowFallback && isAbortOrNetworkErr(e)) {
+        progressHydrated = false;
+        currentUser = buildFallbackUser(authUser, opts.usernameHint);
+        notifySync('syncing');
+        scheduleHydrateRetry(authUser, expectedEpoch, 1500);
+        return currentUser;
+      }
+      throw e;
+    }
+  }
+
   async function flushSave() {
     if (!sb || !currentUser) return;
+    if (!progressHydrated) {
+      // Не перезаписываем облачный прогресс, пока он не загрузился после временного сбоя
+      notifySync('syncing');
+      return;
+    }
     if (syncTimer) {
       clearTimeout(syncTimer);
       syncTimer = null;
@@ -240,14 +517,8 @@
     notifySync('saving');
     try {
       const snapshot = clone(currentUser.data);
-      const { error } = await sb
-        .from('user_progress')
-        .upsert({ user_id: currentUser.id, data: snapshot });
-      if (error) {
-        notifySync('error', error.message);
-      } else {
-        notifySync('saved');
-      }
+      await upsertProgressRaw(currentUser.id, snapshot, '');
+      notifySync('saved');
     } catch (e) {
       notifySync('error', e && e.message ? e.message : 'Нет связи с Supabase');
     } finally {
@@ -267,10 +538,10 @@
 
   // Сохранение перед закрытием/сворачиванием вкладки
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden' && syncTimer) flushSave();
+    if (document.visibilityState === 'hidden' && syncTimer && progressHydrated) flushSave();
   });
   window.addEventListener('beforeunload', () => {
-    if (syncTimer) flushSave();
+    if (syncTimer && progressHydrated) flushSave();
   });
 
   function withTimeout(promise, ms, msg) {
@@ -292,61 +563,115 @@
     try {
       const { data: sessData, error } = await withTimeout(
         sb.auth.getSession(),
-        10000,
-        'Таймаут подключения к Supabase (10 сек). Попробуйте войти вручную.'
+        9000,
+        'Таймаут подключения к Supabase (9 сек). Попробуйте войти вручную.'
       );
       if (myEpoch !== authEpoch) return { ok: true, authenticated: !!currentUser };
       if (error || !sessData || !sessData.session) {
         currentUser = null;
+        currentAccessToken = '';
+        progressHydrated = false;
         return { ok: true, authenticated: false };
       }
-      await withTimeout(
-        loadProfileAndData(sessData.session.user, myEpoch),
-        12000,
-        'Таймаут загрузки профиля из Supabase. Нажмите «Войти» ещё раз.'
-      );
+      const session = sessData.session;
+      currentAccessToken = session.access_token || '';
+      await loadProfileAndData(session.user, currentAccessToken, myEpoch, {
+        allowFallback: true,
+        timeouts: [2500]
+      });
       if (myEpoch !== authEpoch) return { ok: true, authenticated: !!currentUser };
-      return { ok: true, authenticated: true, user: currentUser };
+      return { ok: true, authenticated: true, user: currentUser, pendingSync: !progressHydrated };
     } catch (e) {
       if (myEpoch !== authEpoch) return { ok: true, authenticated: !!currentUser };
       currentUser = null;
+      progressHydrated = false;
       return { ok: false, authenticated: false, error: e && e.message ? e.message : 'Ошибка подключения к Supabase.' };
     }
   }
 
-  async function login(username, password) {
+  async function login(username, password, onStatus) {
     if (!sb) return { ok: false, error: 'Supabase недоступен. Проверьте интернет.' };
-    const key = normUserKey(username);
+    const displayHint = String(username || '').trim().replace(/\s+/g, ' ');
+    const key = normUserKey(displayHint);
     if (!key) return { ok: false, error: 'Введите имя пользователя.' };
     if (!password) return { ok: false, error: 'Введите пароль.' };
 
     const myEpoch = ++authEpoch;
+    clearHydrateRetry();
     const email = usernameToEmail(key);
-    let authRes;
+
+    // Прямой fetch с таймаутом на ВЕСЬ ответ (заголовки + тело), чтобы исключить зависание «Входим…»
+    // Четыре попытки (3.5+5+7+9 с) переживают 20-секундный сброс зависшего HTTP/2-соединения у провайдера.
+    let tokenRes;
     try {
-      authRes = await withTimeout(
-        sb.auth.signInWithPassword({ email, password }),
-        15000,
-        'Supabase отвечает слишком долго (проверьте интернет или VPN).'
+      tokenRes = await fetchBodyWithRetry(
+        `${SUPABASE_URL}/auth/v1/token?grant_type=password`,
+        {
+          method: 'POST',
+          headers: restHeaders('', {}),
+          body: JSON.stringify({ email, password })
+        },
+        {
+          timeouts: [3500, 5000, 7000, 9000],
+          onRetry: (nextAttempt, total) => {
+            if (myEpoch === authEpoch && onStatus) {
+              onStatus(`Связь нестабильна, повтор (${nextAttempt}/${total})…`);
+            }
+          },
+          timeoutMsg: 'Supabase отвечает слишком долго. Проверьте интернет или VPN и попробуйте ещё раз.'
+        }
       );
     } catch (e) {
-      return { ok: false, error: e && e.message ? e.message : 'Ошибка соединения с Supabase.' };
+      if (myEpoch !== authEpoch) return { ok: false, error: 'Вход отменён.' };
+      return { ok: false, error: 'Не удалось связаться с Supabase (проверьте интернет или VPN) и попробуйте ещё раз.' };
     }
 
-    if (authRes.error || !authRes.data || !authRes.data.user) {
-      return { ok: false, error: 'Неверное имя или пароль.' };
+    if (myEpoch !== authEpoch) return { ok: false, error: 'Вход отменён.' };
+
+    const sessionPayload = tryParseJson(tokenRes.text);
+    if (!tokenRes.ok) {
+      if (tokenRes.status >= 400 && tokenRes.status < 500) {
+        return { ok: false, error: 'Неверное имя или пароль.' };
+      }
+      return { ok: false, error: `Ошибка сервера Supabase (${tokenRes.status}). Попробуйте ещё раз.` };
     }
+    if (!sessionPayload || !sessionPayload.access_token || !sessionPayload.refresh_token || !sessionPayload.user) {
+      return { ok: false, error: 'Некорректный ответ авторизации от Supabase.' };
+    }
+
+    // Синхронно сохраняем сессию в формате supabase-js v2 — без лишних сетевых запросов!
+    const storedSession = Object.assign({}, sessionPayload, {
+      expires_at: sessionPayload.expires_at || (Math.floor(Date.now() / 1000) + (sessionPayload.expires_in || 3600))
+    });
+    try {
+      localStorage.setItem(SUPABASE_AUTH_STORAGE_KEY, JSON.stringify(storedSession));
+    } catch (e) {}
+
+    const authUser = sessionPayload.user;
+    const accessToken = sessionPayload.access_token;
+    currentAccessToken = accessToken;
 
     try {
-      await loadProfileAndData(authRes.data.user, myEpoch);
-      // Обновляем last_login_at позже в фоне, чтобы не конкурировать с загрузкой профиля
+      // Быстрая попытка загрузить профиль (2.5 с): если провайдер тормозит HTTP/2,
+      // сразу пускаем пользователя внутрь, а статистику тихо догружаем в фоне!
+      await loadProfileAndData(authUser, accessToken, myEpoch, {
+        allowFallback: true,
+        usernameHint: displayHint,
+        timeouts: [2500]
+      });
+      if (myEpoch !== authEpoch) return { ok: false, error: 'Вход отменён.' };
+
+      // Обновляем last_login_at позже в фоне прямым fetch с тем же токеном
       setTimeout(() => {
-        sb.from('profiles')
-          .update({ last_login_at: new Date().toISOString() })
-          .eq('id', authRes.data.user.id)
-          .then(() => {}, () => {});
-      }, 600);
-      return { ok: true, user: currentUser };
+        if (myEpoch !== authEpoch) return;
+        restFetch(`profiles?id=eq.${encodeURIComponent(authUser.id)}`, {
+          method: 'PATCH',
+          headers: { 'Prefer': 'return=minimal' },
+          body: JSON.stringify({ last_login_at: new Date().toISOString() })
+        }, { token: accessToken, noRefresh: true, timeouts: [3500, 5000] }).catch(() => {});
+      }, 800);
+
+      return { ok: true, user: currentUser, pendingSync: !progressHydrated };
     } catch (e) {
       return { ok: false, error: e && e.message ? e.message : 'Не удалось загрузить профиль.' };
     }
@@ -372,12 +697,25 @@
 
   async function logout() {
     authEpoch++;
-    await flushSave();
-    currentUser = null;
-    adminUsersCache = [];
-    if (sb) {
-      try { await sb.auth.signOut(); } catch (e) {}
+    clearHydrateRetry();
+    if (syncTimer && progressHydrated) {
+      await Promise.race([flushSave(), sleep(2000)]);
+    } else if (syncTimer) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
     }
+    currentUser = null;
+    currentAccessToken = '';
+    progressHydrated = false;
+    adminUsersCache = [];
+    adminRefreshPromise = null;
+    adminLoading = false;
+    adminError = '';
+    if (sb) {
+      // Локальный выход с ограничением по времени + гарантированная очистка токена
+      try { await Promise.race([sb.auth.signOut({ scope: 'local' }), sleep(1200)]); } catch (e) {}
+    }
+    try { localStorage.removeItem(SUPABASE_AUTH_STORAGE_KEY); } catch (e) {}
   }
 
   async function changePassword(oldPass, newPass, confirmPass) {
@@ -403,45 +741,59 @@
   async function adminRefreshUsers() {
     if (!sb || !isAdmin()) {
       adminUsersCache = [];
+      adminLoading = false;
+      adminError = '';
       return [];
     }
-    const [profRes, progRes] = await withRetry(
-      () => Promise.all([
-        sb
-          .from('profiles')
-          .select('id, username_key, display_name, role, created_at, last_login_at')
-          .order('created_at', { ascending: true }),
-        sb
-          .from('user_progress')
-          .select('user_id, data, updated_at')
-      ]),
-      2,
-      8000,
-      'Таймаут загрузки списка пользователей.'
-    );
+    if (adminRefreshPromise) return adminRefreshPromise;
 
-    if (profRes.error || !profRes.data) throw new Error(profRes.error ? profRes.error.message : 'Ошибка загрузки пользователей.');
-    if (progRes.error) throw new Error(progRes.error.message);
+    const myEpoch = authEpoch;
+    adminLoading = true;
+    adminError = '';
+    notifyAdmin();
+    adminRefreshPromise = (async () => {
+      const q = 'profiles?select=id,username_key,display_name,role,created_at,last_login_at,user_progress(data,updated_at)&order=created_at.asc';
+      const res = await restFetch(q, { method: 'GET' }, {
+        timeouts: [3500, 5000, 7000],
+        timeoutMsg: 'Таймаут загрузки списка пользователей.'
+      });
+      if (!res.ok) {
+        throw new Error(parseRestError(res, 'Ошибка загрузки пользователей'));
+      }
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !isAdmin()) return [];
 
-    const progMap = new Map();
-    (progRes.data || []).forEach(r => progMap.set(r.user_id, r));
+      adminUsersCache = (rows || []).map(p => {
+        const pr = extractProgressRow(p.user_progress);
+        const data = sanitizeData(pr ? pr.data : {});
+        return {
+          id: p.id,
+          key: p.username_key,
+          displayName: p.display_name,
+          role: p.role,
+          createdAt: p.created_at,
+          lastLoginAt: p.last_login_at,
+          updatedAt: pr ? pr.updated_at : null,
+          readiness: computeReadinessFor(data),
+          data
+        };
+      });
+      adminError = '';
+      return adminUsersCache;
+    })();
 
-    adminUsersCache = profRes.data.map(p => {
-      const pr = progMap.get(p.id);
-      const data = sanitizeData(pr ? pr.data : {});
-      return {
-        id: p.id,
-        key: p.username_key,
-        displayName: p.display_name,
-        role: p.role,
-        createdAt: p.created_at,
-        lastLoginAt: p.last_login_at,
-        updatedAt: pr ? pr.updated_at : null,
-        readiness: computeReadinessFor(data),
-        data
-      };
-    });
-    return adminUsersCache;
+    try {
+      return await adminRefreshPromise;
+    } catch (err) {
+      if (myEpoch === authEpoch) {
+        adminError = err && err.message ? err.message : 'Ошибка загрузки списка пользователей.';
+      }
+      throw err;
+    } finally {
+      adminRefreshPromise = null;
+      adminLoading = false;
+      notifyAdmin();
+    }
   }
 
   async function adminCreateUser(username, password) {
@@ -567,6 +919,11 @@
     isCloud: true,
     init,
     onSyncChange: fn => { syncListeners.push(fn); },
+    onHydrate: fn => { hydrateListeners.push(fn); },
+    onAdminChange: fn => { adminListeners.push(fn); },
+    isHydrated: () => progressHydrated,
+    isAdminLoading: () => adminLoading,
+    getAdminError: () => adminError,
     getLastSyncError: () => lastSyncError,
     flushSave,
     // Auth

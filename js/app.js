@@ -297,7 +297,7 @@
     if (view === 'admin' && Store.isAdmin() && Store.adminRefreshUsers) {
       Store.adminRefreshUsers()
         .then(() => { if (currentView === 'admin') render(); })
-        .catch(() => {});
+        .catch(() => { if (currentView === 'admin') render(); });
     }
   }
 
@@ -389,9 +389,10 @@
       }
       let res;
       try {
+        const onStatus = msg => { if (btn) btn.textContent = msg; };
         res = isReg
           ? await Store.register(name, pass, pass2)
-          : await Store.login(name, pass);
+          : await Store.login(name, pass, onStatus);
       } catch (err) {
         res = { ok: false, error: err && err.message ? err.message : 'Ошибка соединения с сервером.' };
       }
@@ -408,7 +409,9 @@
       $$('.nav-item').forEach(btnEl => btnEl.classList.toggle('active', btnEl.dataset.view === 'dashboard'));
       $('#pageTitle').textContent = VIEW_META.dashboard.title;
       $('#pageSubtitle').textContent = VIEW_META.dashboard.sub;
-      toast(`Добро пожаловать, ${res.user.displayName}!`);
+      toast(res.pendingSync
+        ? `Добро пожаловать, ${res.user.displayName}! Догружаем статистику из облака…`
+        : `Добро пожаловать, ${res.user.displayName}!`, res.pendingSync ? 4200 : 2600);
       render();
     };
   }
@@ -2371,7 +2374,7 @@
                 </tr>
               </thead>
               <tbody>
-                ${filtered.map(u => `
+                ${filtered.length ? filtered.map(u => `
                   <tr>
                     <td><b>${esc(u.displayName)}</b></td>
                     <td><span class="chip ${u.role === 'admin' ? 'amber' : ''}">${u.role === 'admin' ? 'Админ' : 'Ученик'}</span></td>
@@ -2389,7 +2392,15 @@
                       </div>
                     </td>
                   </tr>
-                `).join('')}
+                `).join('') : `<tr><td colspan="9" class="text-soft" style="text-align:center; padding:18px">${
+                  allUsers.length
+                    ? 'Никого не найдено по запросу.'
+                    : (Store.isAdminLoading && Store.isAdminLoading())
+                      ? 'Загрузка списка пользователей…'
+                      : (Store.getAdminError && Store.getAdminError())
+                        ? `Не удалось загрузить: ${esc(Store.getAdminError())}. Нажмите «Обновить список».`
+                        : 'Загрузка списка пользователей…'
+                }</td></tr>`}
               </tbody>
             </table>
           </div>
@@ -2528,6 +2539,22 @@
     Store.onSyncChange((status, err) => {
       if (status === 'error' && err) toast(`Ошибка синхронизации с облаком: ${err}`, 5000);
     });
+    if (Store.onAdminChange) {
+      Store.onAdminChange(() => {
+        if (currentView === 'admin' && Store.isAdmin()) render();
+      });
+    }
+    if (Store.onHydrate) {
+      Store.onHydrate(() => {
+        if (!Store.isAuthenticated()) return;
+        syncSidebarUser();
+        render();
+        toast('Статистика синхронизирована с облаком');
+        if (currentView === 'admin' && Store.isAdmin() && Store.adminRefreshUsers) {
+          Store.adminRefreshUsers().then(() => { if (currentView === 'admin') render(); }).catch(() => {});
+        }
+      });
+    }
 
     const gate = $('#authGate');
     const shell = $('#appShell');
