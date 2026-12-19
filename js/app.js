@@ -2536,10 +2536,7 @@
     gate.innerHTML = `<div class="auth-card" style="text-align:center"><h2 style="margin:0 0 8px">Сетевой Экзамен</h2><p class="text-soft" style="margin:0">Подключение к облачной базе Supabase…</p></div>`;
 
     try {
-      const initRes = await Promise.race([
-        Store.init(),
-        new Promise(resolve => setTimeout(() => resolve({ ok: false, error: 'Истекло время ожидания ответа от Supabase.' }), 7500))
-      ]);
+      const initRes = await Store.init();
       if (initRes && !initRes.ok && initRes.error) {
         ui.authError = initRes.error;
       }

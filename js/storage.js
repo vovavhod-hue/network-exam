@@ -70,6 +70,7 @@
 
   let currentUser = null; // { id, key, displayName, role, createdAt, lastLoginAt, data }
   let adminUsersCache = [];
+  let authEpoch = 0;
   let syncTimer = null;
   let syncInFlight = false;
   let syncPending = false;
@@ -150,38 +151,43 @@
     return json;
   }
 
-  async function loadProfileAndData(authUser) {
-    const { data: profile, error: pErr } = await sb
-      .from('profiles')
-      .select('id, username_key, display_name, role, created_at, last_login_at')
-      .eq('id', authUser.id)
-      .maybeSingle();
+  async function loadProfileAndData(authUser, expectedEpoch) {
+    // Параллельно загружаем профиль и прогресс (1 round-trip вместо 2!)
+    const [profRes, progRes] = await Promise.all([
+      sb
+        .from('profiles')
+        .select('id, username_key, display_name, role, created_at, last_login_at')
+        .eq('id', authUser.id)
+        .maybeSingle(),
+      sb
+        .from('user_progress')
+        .select('data, updated_at')
+        .eq('user_id', authUser.id)
+        .maybeSingle()
+    ]);
 
-    if (pErr || !profile) {
-      throw new Error(pErr ? pErr.message : 'Профиль не найден в базе данных.');
+    if (expectedEpoch !== undefined && expectedEpoch !== authEpoch) return null;
+
+    if (profRes.error || !profRes.data) {
+      throw new Error(profRes.error ? profRes.error.message : 'Профиль не найден в базе данных.');
     }
+    if (progRes.error) throw new Error(progRes.error.message);
 
-    const { data: progRow, error: prErr } = await sb
-      .from('user_progress')
-      .select('data, updated_at')
-      .eq('user_id', authUser.id)
-      .maybeSingle();
+    const profile = profRes.data;
+    let data = sanitizeData(progRes.data ? progRes.data.data : {});
 
-    if (prErr) throw new Error(prErr.message);
-
-    let data = sanitizeData(progRow ? progRow.data : {});
-
-    // Однократный перенос старого локального прогресса, если облако ещё пустое
+    // Однократный перенос старого локального прогресса в фоне, если облако ещё пустое
     if (isEmptyData(data)) {
       const legacy = readLegacyProgressFor(profile.username_key);
       if (legacy) {
         data = legacy;
-        await sb.from('user_progress').upsert({ user_id: profile.id, data });
-        clearLegacyMigrated(profile.username_key);
+        sb.from('user_progress').upsert({ user_id: profile.id, data })
+          .then(({ error }) => { if (!error) clearLegacyMigrated(profile.username_key); })
+          .catch(() => {});
       }
     }
 
-    // Гарантируем роль admin по серверному app_metadata/profiles
+    // Роль admin проверяется по серверному app_metadata и profiles.role
     const isAdminFlag = profile.role === 'admin' && (authUser.app_metadata && authUser.app_metadata.role === 'admin');
     currentUser = {
       id: profile.id,
@@ -193,8 +199,9 @@
       data
     };
 
+    // Список всех пользователей для админа подгружаем в фоне — НЕ блокируем вход!
     if (currentUser.role === 'admin') {
-      await adminRefreshUsers();
+      setTimeout(() => { adminRefreshUsers().catch(() => {}); }, 0);
     } else {
       adminUsersCache = [];
     }
@@ -263,23 +270,27 @@
     if (!sb) {
       return { ok: false, error: 'Не удалось загрузить библиотеку Supabase. Проверьте интернет или отключите блокировщик для cdn.jsdelivr.net.' };
     }
+    const myEpoch = authEpoch;
     try {
       const { data: sessData, error } = await withTimeout(
         sb.auth.getSession(),
-        6000,
-        'Таймаут подключения к Supabase (6 сек).'
+        10000,
+        'Таймаут подключения к Supabase (10 сек). Попробуйте войти вручную.'
       );
+      if (myEpoch !== authEpoch) return { ok: true, authenticated: !!currentUser };
       if (error || !sessData || !sessData.session) {
         currentUser = null;
         return { ok: true, authenticated: false };
       }
       await withTimeout(
-        loadProfileAndData(sessData.session.user),
-        8000,
-        'Таймаут загрузки профиля из Supabase.'
+        loadProfileAndData(sessData.session.user, myEpoch),
+        12000,
+        'Таймаут загрузки профиля из Supabase. Нажмите «Войти» ещё раз.'
       );
+      if (myEpoch !== authEpoch) return { ok: true, authenticated: !!currentUser };
       return { ok: true, authenticated: true, user: currentUser };
     } catch (e) {
+      if (myEpoch !== authEpoch) return { ok: true, authenticated: !!currentUser };
       currentUser = null;
       return { ok: false, authenticated: false, error: e && e.message ? e.message : 'Ошибка подключения к Supabase.' };
     }
@@ -291,19 +302,39 @@
     if (!key) return { ok: false, error: 'Введите имя пользователя.' };
     if (!password) return { ok: false, error: 'Введите пароль.' };
 
+    const myEpoch = ++authEpoch;
     const email = usernameToEmail(key);
-    const { data, error } = await sb.auth.signInWithPassword({ email, password });
-    if (error || !data || !data.user) {
+    let authRes;
+    try {
+      authRes = await withTimeout(
+        sb.auth.signInWithPassword({ email, password }),
+        15000,
+        'Supabase отвечает слишком долго (проверьте интернет или VPN).'
+      );
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Ошибка соединения с Supabase.' };
+    }
+
+    if (authRes.error || !authRes.data || !authRes.data.user) {
       return { ok: false, error: 'Неверное имя или пароль.' };
     }
 
     try {
-      const nowIso = new Date().toISOString();
-      await sb.from('profiles').update({ last_login_at: nowIso }).eq('id', data.user.id);
-      await loadProfileAndData(data.user);
+      // Обновляем last_login_at в фоне, не задерживая вход пользователя
+      sb.from('profiles')
+        .update({ last_login_at: new Date().toISOString() })
+        .eq('id', authRes.data.user.id)
+        .then(() => {})
+        .catch(() => {});
+
+      await withTimeout(
+        loadProfileAndData(authRes.data.user, myEpoch),
+        15000,
+        'Не удалось загрузить профиль (таймаут). Попробуйте ещё раз.'
+      );
       return { ok: true, user: currentUser };
     } catch (e) {
-      return { ok: false, error: e.message || 'Не удалось загрузить профиль.' };
+      return { ok: false, error: e && e.message ? e.message : 'Не удалось загрузить профиль.' };
     }
   }
 
@@ -326,6 +357,7 @@
   }
 
   async function logout() {
+    authEpoch++;
     await flushSave();
     currentUser = null;
     adminUsersCache = [];
@@ -359,23 +391,27 @@
       adminUsersCache = [];
       return [];
     }
-    const { data: profiles, error: pErr } = await sb
-      .from('profiles')
-      .select('id, username_key, display_name, role, created_at, last_login_at')
-      .order('created_at', { ascending: true });
+    const [profRes, progRes] = await withTimeout(
+      Promise.all([
+        sb
+          .from('profiles')
+          .select('id, username_key, display_name, role, created_at, last_login_at')
+          .order('created_at', { ascending: true }),
+        sb
+          .from('user_progress')
+          .select('user_id, data, updated_at')
+      ]),
+      15000,
+      'Таймаут загрузки списка пользователей.'
+    );
 
-    if (pErr || !profiles) throw new Error(pErr ? pErr.message : 'Ошибка загрузки пользователей.');
-
-    const { data: progressRows, error: prErr } = await sb
-      .from('user_progress')
-      .select('user_id, data, updated_at');
-
-    if (prErr) throw new Error(prErr.message);
+    if (profRes.error || !profRes.data) throw new Error(profRes.error ? profRes.error.message : 'Ошибка загрузки пользователей.');
+    if (progRes.error) throw new Error(progRes.error.message);
 
     const progMap = new Map();
-    (progressRows || []).forEach(r => progMap.set(r.user_id, r));
+    (progRes.data || []).forEach(r => progMap.set(r.user_id, r));
 
-    adminUsersCache = profiles.map(p => {
+    adminUsersCache = profRes.data.map(p => {
       const pr = progMap.get(p.id);
       const data = sanitizeData(pr ? pr.data : {});
       return {
