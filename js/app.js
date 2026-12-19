@@ -391,7 +391,7 @@
       try {
         const onStatus = msg => { if (btn) btn.textContent = msg; };
         res = isReg
-          ? await Store.register(name, pass, pass2)
+          ? await Store.register(name, pass, pass2, onStatus)
           : await Store.login(name, pass, onStatus);
       } catch (err) {
         res = { ok: false, error: err && err.message ? err.message : 'Ошибка соединения с сервером.' };
@@ -2358,6 +2358,8 @@
             <input id="admSearch" class="input" type="search" placeholder="Поиск по имени..." value="${esc(ui.adminSearch)}" style="max-width:300px" />
           </div>
 
+          ${allUsers.length && Store.getAdminError && Store.getAdminError() ? `<div class="result-box bad mb-12">${esc(Store.getAdminError())}</div>` : ''}
+
           <div class="table-wrap">
             <table class="data-table">
               <thead>
@@ -2398,7 +2400,7 @@
                     : (Store.isAdminLoading && Store.isAdminLoading())
                       ? 'Загрузка списка пользователей…'
                       : (Store.getAdminError && Store.getAdminError())
-                        ? `Не удалось загрузить: ${esc(Store.getAdminError())}. Нажмите «Обновить список».`
+                        ? `Не удалось загрузить: ${esc(Store.getAdminError())}. Нажмите «Обновить список» или включите VPN (провайдеры в РФ замедляют HTTP/2 к Supabase).`
                         : 'Загрузка списка пользователей…'
                 }</td></tr>`}
               </tbody>

@@ -129,13 +129,11 @@
     const timeouts = Array.isArray(opts.timeouts) ? opts.timeouts : [3500, 5000, 7000];
     const attempts = opts.attempts || timeouts.length;
     const msg = opts.timeoutMsg || 'Таймаут ответа от Supabase.';
+    // Фиксированный credentials: 'omit' сохраняет браузерный кэш CORS preflight (Access-Control-Max-Age: 3600)
+    const reqInit = init.credentials ? init : Object.assign({}, init, { credentials: 'omit' });
     let lastErr = null;
     for (let i = 0; i < attempts; i++) {
       const tMs = timeouts[i] || timeouts[timeouts.length - 1];
-      // Чередуем пулы соединений (omit <-> same-origin) при повторе, чтобы обойти зависший HTTP/2-сокет
-      const reqInit = init.credentials
-        ? init
-        : Object.assign({}, init, { credentials: i % 2 === 0 ? 'omit' : 'same-origin' });
       try {
         const res = await fetchBodyOnce(url, reqInit, tMs, msg);
         // Не повторяем при клиентских ошибках (400/401/403/404), повторяем при временных 502/503/504
@@ -163,11 +161,10 @@
     try { return JSON.parse(text); } catch (e) { return null; }
   }
 
-  function restHeaders(accessToken, extra = {}) {
-    const h = {
-      'apikey': SUPABASE_PUBLISHABLE_KEY,
-      'Content-Type': 'application/json'
-    };
+  function restHeaders(accessToken, extra = {}, method = 'GET') {
+    const h = { 'apikey': SUPABASE_PUBLISHABLE_KEY };
+    const m = String(method || 'GET').toUpperCase();
+    if (m !== 'GET' && m !== 'HEAD') h['Content-Type'] = 'application/json';
     if (accessToken) h['Authorization'] = `Bearer ${accessToken}`;
     return Object.assign(h, extra);
   }
@@ -322,7 +319,7 @@
     }
     const url = `${SUPABASE_URL}/rest/v1/${pathAndQuery}`;
     const makeInit = tk => Object.assign({}, init, {
-      headers: restHeaders(tk, init.headers || {})
+      headers: restHeaders(tk, init.headers || {}, init.method || 'GET')
     });
     let res = await fetchBodyWithRetry(url, makeInit(token), opts);
     if (res.status === 401 && !opts.noRefresh) {
@@ -332,7 +329,7 @@
     return res;
   }
 
-  async function callEdgeFunction(payload, requireAuth) {
+  async function callEdgeFunction(payload, requireAuth, opts = {}) {
     const headers = {
       'Content-Type': 'application/json',
       'apikey': SUPABASE_PUBLISHABLE_KEY
@@ -348,13 +345,17 @@
         method: 'POST',
         headers,
         body: JSON.stringify(payload)
-      }, { timeouts: [12000], attempts: 1, timeoutMsg: 'Сервер отвечает слишком долго (таймаут).' });
+      }, {
+        timeouts: opts.timeouts || [4000, 6000, 10000],
+        onRetry: opts.onRetry,
+        timeoutMsg: 'Сервер отвечает слишком долго (таймаут).'
+      });
     } catch (e) {
-      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+      return { ok: false, isNetworkError: true, error: e && e.message ? e.message : 'Нет связи с сервером.' };
     }
     const json = tryParseJson(res.text) || {};
     if (!res.ok || !json.ok) {
-      return { ok: false, error: json.error || `Ошибка сервера (${res.status})` };
+      return { ok: false, status: res.status, error: json.error || `Ошибка сервера (${res.status})` };
     }
     return json;
   }
@@ -608,7 +609,7 @@
         `${SUPABASE_URL}/auth/v1/token?grant_type=password`,
         {
           method: 'POST',
-          headers: restHeaders('', {}),
+          headers: restHeaders('', {}, 'POST'),
           body: JSON.stringify({ email, password })
         },
         {
@@ -677,7 +678,7 @@
     }
   }
 
-  async function register(username, password, passwordConfirm) {
+  async function register(username, password, passwordConfirm, onStatus) {
     if (!sb) return { ok: false, error: 'Supabase недоступен. Проверьте интернет.' };
     const displayName = String(username || '').trim().replace(/\s+/g, ' ');
     if (displayName.length < 2 || displayName.length > 32) {
@@ -690,9 +691,25 @@
       return { ok: false, error: 'Пароли не совпадают.' };
     }
 
-    const regRes = await callEdgeFunction({ action: 'register', username: displayName, password }, false);
-    if (!regRes.ok) return regRes;
-    return login(displayName, password);
+    const regRes = await callEdgeFunction(
+      { action: 'register', username: displayName, password },
+      false,
+      {
+        timeouts: [4500, 6500, 10000],
+        onRetry: (nextAttempt, total) => {
+          if (onStatus) onStatus(`Связь нестабильна, повтор (${nextAttempt}/${total})…`);
+        }
+      }
+    );
+    if (!regRes.ok) {
+      // Если ответ оборвался, но аккаунт успел создаться на сервере — пробуем сразу войти
+      if (regRes.isNetworkError) {
+        const tryLogin = await login(displayName, password, onStatus);
+        if (tryLogin.ok) return tryLogin;
+      }
+      return regRes;
+    }
+    return login(displayName, password, onStatus);
   }
 
   async function logout() {
@@ -752,20 +769,10 @@
     adminError = '';
     notifyAdmin();
     adminRefreshPromise = (async () => {
-      const q = 'profiles?select=id,username_key,display_name,role,created_at,last_login_at,user_progress(data,updated_at)&order=created_at.asc';
-      const res = await restFetch(q, { method: 'GET' }, {
-        timeouts: [3500, 5000, 7000],
-        timeoutMsg: 'Таймаут загрузки списка пользователей.'
-      });
-      if (!res.ok) {
-        throw new Error(parseRestError(res, 'Ошибка загрузки пользователей'));
-      }
-      const rows = tryParseJson(res.text) || [];
-      if (myEpoch !== authEpoch || !isAdmin()) return [];
-
-      adminUsersCache = (rows || []).map(p => {
+      const mapRows = (rows, prevMap) => (rows || []).map(p => {
         const pr = extractProgressRow(p.user_progress);
-        const data = sanitizeData(pr ? pr.data : {});
+        const prev = prevMap ? prevMap.get(p.id) : null;
+        const data = pr ? sanitizeData(pr.data) : (prev ? prev.data : sanitizeData({}));
         return {
           id: p.id,
           key: p.username_key,
@@ -773,11 +780,45 @@
           role: p.role,
           createdAt: p.created_at,
           lastLoginAt: p.last_login_at,
-          updatedAt: pr ? pr.updated_at : null,
+          updatedAt: pr ? pr.updated_at : (prev ? prev.updatedAt : null),
           readiness: computeReadinessFor(data),
           data
         };
       });
+
+      const prevMap = new Map(adminUsersCache.map(u => [u.id, u]));
+      const qFull = 'profiles?select=id,username_key,display_name,role,created_at,last_login_at,user_progress(data,updated_at)&order=created_at.asc';
+      let res;
+      try {
+        res = await restFetch(qFull, { method: 'GET' }, {
+          timeouts: [4000, 6000, 9000],
+          timeoutMsg: 'Таймаут загрузки списка пользователей'
+        });
+      } catch (fullErr) {
+        // Запасной облегчённый запрос только метаданных профилей (~0.5 КБ), чтобы таблица не была пустой
+        if (!isAbortOrNetworkErr(fullErr)) throw fullErr;
+        const qLight = 'profiles?select=id,username_key,display_name,role,created_at,last_login_at&order=created_at.asc';
+        const lightRes = await restFetch(qLight, { method: 'GET' }, {
+          timeouts: [4000, 6000],
+          timeoutMsg: 'Таймаут загрузки списка пользователей'
+        });
+        if (!lightRes.ok) {
+          throw new Error(parseRestError(lightRes, 'Ошибка загрузки пользователей'));
+        }
+        const lightRows = tryParseJson(lightRes.text) || [];
+        if (myEpoch !== authEpoch || !isAdmin()) return [];
+        adminUsersCache = mapRows(lightRows, prevMap);
+        adminError = 'Показаны только профили (статистика не успела загрузиться — нажмите «Обновить список»)';
+        return adminUsersCache;
+      }
+
+      if (!res.ok) {
+        throw new Error(parseRestError(res, 'Ошибка загрузки пользователей'));
+      }
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !isAdmin()) return [];
+
+      adminUsersCache = mapRows(rows, prevMap);
       adminError = '';
       return adminUsersCache;
     })();
