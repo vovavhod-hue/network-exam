@@ -294,6 +294,11 @@
     closeMobileMenu();
     render();
     window.scrollTo({ top: 0, behavior: 'instant' });
+    if (view === 'admin' && Store.isAdmin() && Store.adminRefreshUsers) {
+      Store.adminRefreshUsers()
+        .then(() => { if (currentView === 'admin') render(); })
+        .catch(() => {});
+    }
   }
 
   function closeMobileMenu() {
@@ -339,7 +344,7 @@
           </div>
           <div class="field">
             <label for="authPass">Пароль</label>
-            <input id="authPass" class="input" type="password" placeholder="Введите пароль" required />
+            <input id="authPass" class="input" type="password" placeholder="${isReg ? 'Минимум 6 символов' : 'Введите пароль'}" required />
           </div>
           ${isReg ? `
             <div class="field">
@@ -347,13 +352,13 @@
               <input id="authPass2" class="input" type="password" placeholder="Повторите пароль" required />
             </div>
           ` : ''}
-          <button type="submit" class="btn btn-primary btn-lg" style="width:100%; margin-top:4px">
+          <button type="submit" id="authSubmitBtn" class="btn btn-primary btn-lg" style="width:100%; margin-top:4px">
             ${isReg ? 'Создать профиль и войти' : 'Войти в профиль'}
           </button>
         </form>
 
         <div class="auth-foot">
-          <span>Профили хранятся локально в этом браузере. Для переноса прогресса используйте экспорт JSON.</span>
+          <span>☁️ Профили и статистика синхронизируются в облаке Supabase между всеми устройствами.</span>
           <button type="button" class="btn btn-sm btn-ghost" id="authThemeBtn">${Store.getTheme() === 'dark' ? '☀️' : '🌙'}</button>
         </div>
       </div>
@@ -372,13 +377,24 @@
       renderAuthGate();
     };
 
-    $('#authForm').onsubmit = e => {
+    $('#authForm').onsubmit = async e => {
       e.preventDefault();
+      const btn = $('#authSubmitBtn');
       const name = $('#authUser').value;
       const pass = $('#authPass').value;
-      const res = isReg
-        ? Store.register(name, pass, $('#authPass2').value)
-        : Store.login(name, pass);
+      const pass2 = isReg ? $('#authPass2').value : undefined;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = isReg ? 'Создаём профиль…' : 'Входим…';
+      }
+      let res;
+      try {
+        res = isReg
+          ? await Store.register(name, pass, pass2)
+          : await Store.login(name, pass);
+      } catch (err) {
+        res = { ok: false, error: err && err.message ? err.message : 'Ошибка соединения с сервером.' };
+      }
       if (!res.ok) {
         ui.authError = res.error;
         renderAuthGate();
@@ -389,7 +405,7 @@
       gate.hidden = true;
       shell.hidden = false;
       currentView = 'dashboard';
-      $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === 'dashboard'));
+      $$('.nav-item').forEach(btnEl => btnEl.classList.toggle('active', btnEl.dataset.view === 'dashboard'));
       $('#pageTitle').textContent = VIEW_META.dashboard.title;
       $('#pageSubtitle').textContent = VIEW_META.dashboard.sub;
       toast(`Добро пожаловать, ${res.user.displayName}!`);
@@ -2217,7 +2233,7 @@
               <div class="grid-2">
                 <div class="field">
                   <label for="cpNew">Новый пароль</label>
-                  <input id="cpNew" type="password" class="input" placeholder="Мин. 3 символа" required />
+                  <input id="cpNew" type="password" class="input" placeholder="Мин. 6 символов" required />
                 </div>
                 <div class="field">
                   <label for="cpNew2">Повторите новый</label>
@@ -2261,10 +2277,13 @@
 
     if ($('#profGoAdmin')) $('#profGoAdmin').onclick = () => navigate('admin');
     $('#profLogoutBtn').onclick = handleLogout;
-    $('#changePassForm').onsubmit = e => {
+    $('#changePassForm').onsubmit = async e => {
       e.preventDefault();
-      const res = Store.changePassword($('#cpOld').value, $('#cpNew').value, $('#cpNew2').value);
-      if (!res.ok) { toast(res.error, 4000); return; }
+      const submitBtn = e.target.querySelector('button[type="submit"]');
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Обновляем…'; }
+      const res = await Store.changePassword($('#cpOld').value, $('#cpNew').value, $('#cpNew2').value);
+      if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Обновить пароль'; }
+      if (!res.ok) { toast(res.error, 4500); return; }
       toast('Пароль успешно изменён!');
       e.target.reset();
     };
@@ -2308,9 +2327,9 @@
 
     root.innerHTML = `
       <div class="stack-16">
-        <div class="trap-box">
-          <strong>Важно про хранение данных на GitHub Pages</strong>
-          Сайт полностью статический (без серверной базы данных), поэтому здесь отображаются все профили, созданные в <b>этом браузере</b>. Чтобы видеть учеников, которые заходят с других компьютеров и телефонов, понадобится подключить облачную БД (например, бесплатный Supabase).
+        <div class="result-box ok">
+          <strong>Облачная синхронизация активна (Supabase)</strong>
+          Здесь в реальном времени отображаются все пользователи с любых компьютеров и телефонов. Доступ защищён серверным Supabase Auth и правилами RLS.
         </div>
 
         <div class="grid-4">
@@ -2326,7 +2345,10 @@
               <h3 class="card-title">Пользователи и успеваемость</h3>
               <p class="card-subtitle">Нажмите «Подробнее», чтобы посмотреть карту знаний Q1–Q23 и историю конкретного пользователя</p>
             </div>
-            <button class="btn btn-sm" id="admExportAll">Экспорт всех (JSON)</button>
+            <div class="row-wrap">
+              <button class="btn btn-sm" id="admRefreshBtn">Обновить список</button>
+              <button class="btn btn-sm" id="admExportAll">Экспорт всех (JSON)</button>
+            </div>
           </div>
 
           <div class="row-wrap mb-12">
@@ -2412,13 +2434,26 @@
             </div>
             <div class="field" style="flex:1; min-width:180px">
               <label for="admNewPass">Пароль</label>
-              <input id="admNewPass" class="input" type="password" placeholder="Мин. 3 символа" required />
+              <input id="admNewPass" class="input" type="password" placeholder="Мин. 6 символов" required />
             </div>
-            <button type="submit" class="btn btn-primary">Создать</button>
+            <button type="submit" id="admCreateBtn" class="btn btn-primary">Создать</button>
           </form>
         </div>
       </div>
     `;
+
+    $('#admRefreshBtn').onclick = async () => {
+      const b = $('#admRefreshBtn');
+      b.disabled = true;
+      b.textContent = 'Обновляем…';
+      try {
+        await Store.adminRefreshUsers();
+        toast('Список пользователей обновлён');
+      } catch (err) {
+        toast(err.message || 'Ошибка обновления', 4500);
+      }
+      render();
+    };
 
     $('#admSearch').oninput = e => {
       ui.adminSearch = e.target.value;
@@ -2441,40 +2476,45 @@
       ui.adminExpandedKey = ui.adminExpandedKey === k ? null : k;
       render();
     });
-    $$('[data-adm-pass]', root).forEach(b => b.onclick = () => {
+    $$('[data-adm-pass]', root).forEach(b => b.onclick = async () => {
       const k = b.dataset.admPass;
       const target = allUsers.find(x => x.key === k);
-      const np = prompt(`Введите новый пароль для «${target ? target.displayName : k}» (мин. 3 символа):`);
+      if (!target) return;
+      const np = prompt(`Введите новый пароль для «${target.displayName}» (мин. 6 символов):`);
       if (np === null) return;
-      const res = Store.adminResetPassword(k, np);
-      if (!res.ok) toast(res.error, 4000);
+      const res = await Store.adminResetPassword(target.id, np);
+      if (!res.ok) toast(res.error, 4500);
       else toast('Пароль обновлён');
     });
-    $$('[data-adm-del]', root).forEach(b => b.onclick = () => {
+    $$('[data-adm-del]', root).forEach(b => b.onclick = async () => {
       const k = b.dataset.admDel;
       const target = allUsers.find(x => x.key === k);
-      if (!confirm(`Удалить профиль «${target ? target.displayName : k}» и всю его статистику?`)) return;
-      const res = Store.adminDeleteUser(k);
-      if (!res.ok) toast(res.error, 4000);
+      if (!target) return;
+      if (!confirm(`Удалить профиль «${target.displayName}» и всю его статистику?`)) return;
+      const res = await Store.adminDeleteUser(target.id);
+      if (!res.ok) toast(res.error, 4500);
       else {
         if (ui.adminExpandedKey === k) ui.adminExpandedKey = null;
         toast('Пользователь удалён');
         render();
       }
     });
-    $('#admCreateForm').onsubmit = e => {
+    $('#admCreateForm').onsubmit = async e => {
       e.preventDefault();
-      const res = Store.adminCreateUser($('#admNewName').value, $('#admNewPass').value);
-      if (!res.ok) { toast(res.error, 4000); return; }
+      const btn = $('#admCreateBtn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Создаём…'; }
+      const res = await Store.adminCreateUser($('#admNewName').value, $('#admNewPass').value);
+      if (btn) { btn.disabled = false; btn.textContent = 'Создать'; }
+      if (!res.ok) { toast(res.error, 4500); return; }
       toast(`Пользователь «${res.user.displayName}» создан`);
       e.target.reset();
       render();
     };
   }
 
-  function handleLogout() {
+  async function handleLogout() {
     resetEphemeralUserState();
-    Store.logout();
+    await Store.logout();
     ui.authTab = 'login';
     ui.authError = '';
     render();
@@ -2482,8 +2522,20 @@
   }
 
   // ===== Global Listeners & Init =====
-  function init() {
+  async function init() {
     applyTheme(Store.getTheme());
+
+    Store.onSyncChange((status, err) => {
+      if (status === 'error' && err) toast(`Ошибка синхронизации с облаком: ${err}`, 5000);
+    });
+
+    const gate = $('#authGate');
+    const shell = $('#appShell');
+    gate.hidden = false;
+    shell.hidden = true;
+    gate.innerHTML = `<div class="auth-card" style="text-align:center"><h2 style="margin:0 0 8px">Сетевой Экзамен</h2><p class="text-soft" style="margin:0">Подключение к облачной базе Supabase…</p></div>`;
+
+    await Store.init();
 
     $$('.nav-item').forEach(btn => btn.onclick = () => navigate(btn.dataset.view));
     $('#quickDiagnosticBtn').onclick = () => navigate('exam');

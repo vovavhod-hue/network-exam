@@ -1,14 +1,14 @@
-// Мультипользовательское хранилище (localStorage): профили, авторизация, панель админа и расчёт готовности.
+// Облачное хранилище на базе Supabase (Auth + Postgres + RLS + Edge Function).
+// Все профили, статистика и админ-панель синхронизируются между любыми компьютерами и телефонами.
+// В клиенте используется ТОЛЬКО публичный publishable-ключ; секретных ключей, паролей и хэшей в коде нет!
 (function () {
-  const LEGACY_KEY = 'net_exam_prep_v1';
-  const USERS_KEY = 'net_exam_users_v1';
-  const SESSION_KEY = 'net_exam_session_v1';
-  const THEME_KEY = 'net_exam_theme_v1';
+  const SUPABASE_URL = 'https://tzsombyfgkioybzsdhsc.supabase.co';
+  const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_kNXsQXV_N7eE7Cr7gwOyLQ_QHVCi2uy';
+  const EDGE_FN_URL = `${SUPABASE_URL}/functions/v1/exam-admin`;
 
-  const ADMIN_KEY = 'вова';
-  const ADMIN_DEFAULT_NAME = 'Вова';
-  // Хэш SHA-256 (чтобы пароль не лежал открытым текстом в публичном репозитории)
-  const ADMIN_PASS_HASH = 'a22db5ac4806abe7f3d11c56ae6464bf54a080c3f818f81f16c2bd27a4d83a8a';
+  const THEME_KEY = 'net_exam_theme_v1';
+  const LEGACY_USERS_KEY = 'net_exam_users_v1';
+  const LEGACY_PREP_KEY = 'net_exam_prep_v1';
 
   const DEFAULT_DATA = {
     selfRatings: {},     // { [topicId]: 'weak' | 'mid' | 'good' }
@@ -28,290 +28,378 @@
     return JSON.parse(JSON.stringify(obj));
   }
 
-  function normUserKey(name) {
-    return String(name || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
-  }
-
-  // Компактный чистый SHA-256 с поддержкой UTF-8 (работает даже на file:// без HTTPS/crypto.subtle)
-  function sha256Hex(asciiStr) {
-    const bytes = new TextEncoder().encode(String(asciiStr));
-    const l = bytes.length;
-    const words = [];
-    for (let i = 0; i < l; i++) {
-      words[i >> 2] = (words[i >> 2] || 0) | (bytes[i] << (24 - (i % 4) * 8));
-    }
-    const bitLen = l * 8;
-    words[l >> 2] = (words[l >> 2] || 0) | (0x80 << (24 - (l % 4) * 8));
-    const padLen = (((l + 8) >> 6) + 1) * 16;
-    while (words.length < padLen) words.push(0);
-    words[padLen - 2] = Math.floor(bitLen / 0x100000000);
-    words[padLen - 1] = bitLen >>> 0;
-
-    const K = [
-      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-    ];
-    let H = [
-      0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
-      0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
-    ];
-    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
-    const W = new Array(64);
-    for (let i = 0; i < words.length; i += 16) {
-      for (let t = 0; t < 16; t++) W[t] = words[i + t] | 0;
-      for (let t = 16; t < 64; t++) {
-        const s0 = rotr(W[t - 15], 7) ^ rotr(W[t - 15], 18) ^ (W[t - 15] >>> 3);
-        const s1 = rotr(W[t - 2], 17) ^ rotr(W[t - 2], 19) ^ (W[t - 2] >>> 10);
-        W[t] = (W[t - 16] + s0 + W[t - 7] + s1) | 0;
-      }
-      let [a, b, c, d, e, f, g, h] = H;
-      for (let t = 0; t < 64; t++) {
-        const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        const ch = (e & f) ^ ((~e) & g);
-        const T1 = (h + S1 + ch + K[t] + W[t]) | 0;
-        const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        const maj = (a & b) ^ (a & c) ^ (b & c);
-        const T2 = (S0 + maj) | 0;
-        h = g; g = f; f = e; e = (d + T1) | 0;
-        d = c; c = b; b = a; a = (T1 + T2) | 0;
-      }
-      H = [
-        (H[0] + a) | 0, (H[1] + b) | 0, (H[2] + c) | 0, (H[3] + d) | 0,
-        (H[4] + e) | 0, (H[5] + f) | 0, (H[6] + g) | 0, (H[7] + h) | 0
-      ];
-    }
-    return H.map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
-  }
-
-  function hashPassword(userKey, password) {
-    return sha256Hex(`netexam::${userKey}::${String(password || '')}`);
-  }
-
   function sanitizeData(raw) {
     return Object.assign(clone(DEFAULT_DATA), raw && typeof raw === 'object' ? raw : {});
   }
 
-  function readLegacyData() {
-    try {
-      const raw = localStorage.getItem(LEGACY_KEY);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' ? parsed : null;
-    } catch (e) {
-      return null;
-    }
+  function isEmptyData(d) {
+    if (!d || typeof d !== 'object') return true;
+    return Object.keys(d.selfRatings || {}).length === 0
+      && Object.keys(d.notes || {}).length === 0
+      && Object.keys(d.openStats || {}).length === 0
+      && Object.keys(d.quizStats || {}).length === 0
+      && Object.keys(d.practicalSolved || {}).length === 0
+      && Object.keys(d.cliCompleted || {}).length === 0
+      && Object.keys(d.flashcards || {}).length === 0
+      && (d.examHistory || []).length === 0
+      && !(d.randomPracticalCount > 0);
   }
 
-  function loadUsers() {
-    let users = {};
-    try {
-      const raw = localStorage.getItem(USERS_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') users = parsed;
-      }
-    } catch (e) {
-      users = {};
-    }
-
-    // Гарантируем существование администратора
-    if (!users[ADMIN_KEY]) {
-      const legacy = readLegacyData();
-      users[ADMIN_KEY] = {
-        key: ADMIN_KEY,
-        displayName: ADMIN_DEFAULT_NAME,
-        role: 'admin',
-        passHash: ADMIN_PASS_HASH,
-        createdAt: Date.now(),
-        lastLoginAt: null,
-        data: sanitizeData(legacy)
-      };
-      if (legacy && legacy.theme) {
-        try { localStorage.setItem(THEME_KEY, legacy.theme); } catch (e) {}
-      }
-      saveUsers(users);
-    } else {
-      // Гарантируем роль admin и целую структуру data
-      users[ADMIN_KEY].role = 'admin';
-      Object.keys(users).forEach(k => {
-        users[k].key = k;
-        users[k].data = sanitizeData(users[k].data);
-      });
-    }
-    return users;
+  function normUserKey(name) {
+    return String(name || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
   }
 
-  function saveUsers(uMap) {
-    try {
-      localStorage.setItem(USERS_KEY, JSON.stringify(uMap));
-    } catch (e) {
-      // Ignore quota errors
-    }
+  function usernameToEmail(usernameKey) {
+    const bytes = new TextEncoder().encode(usernameKey);
+    let hex = '';
+    for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+    return `u_${hex}@example.com`;
   }
 
-  let users = loadUsers();
-  let currentUserKey = null;
-  try {
-    const savedKey = localStorage.getItem(SESSION_KEY);
-    if (savedKey && users[savedKey]) currentUserKey = savedKey;
-  } catch (e) {
-    currentUserKey = null;
-  }
+  const sb = (window.supabase && window.supabase.createClient)
+    ? window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+        auth: {
+          persistSession: true,
+          autoRefreshToken: true,
+          detectSessionInUrl: false
+        }
+      })
+    : null;
 
-  function currentUser() {
-    return currentUserKey && users[currentUserKey] ? users[currentUserKey] : null;
-  }
+  let currentUser = null; // { id, key, displayName, role, createdAt, lastLoginAt, data }
+  let adminUsersCache = [];
+  let syncTimer = null;
+  let syncInFlight = false;
+  let syncPending = false;
+  let lastSyncError = null;
+  let syncListeners = [];
 
-  function currentData() {
-    const u = currentUser();
-    return u ? u.data : clone(DEFAULT_DATA);
-  }
-
-  function saveCurrent() {
-    saveUsers(users);
+  function notifySync(status, err) {
+    lastSyncError = err || null;
+    syncListeners.forEach(fn => { try { fn(status, err); } catch (e) {} });
   }
 
   function getTheme() {
-    try {
-      return localStorage.getItem(THEME_KEY) || 'light';
-    } catch (e) {
-      return 'light';
-    }
+    try { return localStorage.getItem(THEME_KEY) || 'light'; } catch (e) { return 'light'; }
   }
 
   function setTheme(theme) {
     try { localStorage.setItem(THEME_KEY, theme); } catch (e) {}
   }
 
-  // ===== Auth API =====
-  function login(username, password) {
+  function readLegacyProgressFor(userKey) {
+    try {
+      const rawUsers = localStorage.getItem(LEGACY_USERS_KEY);
+      if (rawUsers) {
+        const parsed = JSON.parse(rawUsers);
+        if (parsed && parsed[userKey] && parsed[userKey].data && !isEmptyData(parsed[userKey].data)) {
+          return sanitizeData(parsed[userKey].data);
+        }
+      }
+      if (userKey === 'вова') {
+        const rawPrep = localStorage.getItem(LEGACY_PREP_KEY);
+        if (rawPrep) {
+          const p = JSON.parse(rawPrep);
+          if (p && typeof p === 'object' && !isEmptyData(p)) {
+            return sanitizeData(p);
+          }
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function clearLegacyMigrated(userKey) {
+    try {
+      const rawUsers = localStorage.getItem(LEGACY_USERS_KEY);
+      if (rawUsers) {
+        const parsed = JSON.parse(rawUsers);
+        if (parsed && parsed[userKey]) {
+          delete parsed[userKey];
+          if (Object.keys(parsed).length === 0) localStorage.removeItem(LEGACY_USERS_KEY);
+          else localStorage.setItem(LEGACY_USERS_KEY, JSON.stringify(parsed));
+        }
+      }
+      if (userKey === 'вова') localStorage.removeItem(LEGACY_PREP_KEY);
+    } catch (e) {}
+  }
+
+  async function callEdgeFunction(payload, requireAuth) {
+    const headers = {
+      'Content-Type': 'application/json',
+      'apikey': SUPABASE_PUBLISHABLE_KEY
+    };
+    if (requireAuth) {
+      const { data: sessData } = await sb.auth.getSession();
+      const token = sessData && sessData.session ? sessData.session.access_token : '';
+      if (!token) return { ok: false, error: 'Сессия истекла — войдите заново.' };
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    const res = await fetch(EDGE_FN_URL, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
+    });
+    let json = {};
+    try { json = await res.json(); } catch (e) {}
+    if (!res.ok || !json.ok) {
+      return { ok: false, error: json.error || `Ошибка сервера (${res.status})` };
+    }
+    return json;
+  }
+
+  async function loadProfileAndData(authUser) {
+    const { data: profile, error: pErr } = await sb
+      .from('profiles')
+      .select('id, username_key, display_name, role, created_at, last_login_at')
+      .eq('id', authUser.id)
+      .maybeSingle();
+
+    if (pErr || !profile) {
+      throw new Error(pErr ? pErr.message : 'Профиль не найден в базе данных.');
+    }
+
+    const { data: progRow, error: prErr } = await sb
+      .from('user_progress')
+      .select('data, updated_at')
+      .eq('user_id', authUser.id)
+      .maybeSingle();
+
+    if (prErr) throw new Error(prErr.message);
+
+    let data = sanitizeData(progRow ? progRow.data : {});
+
+    // Однократный перенос старого локального прогресса, если облако ещё пустое
+    if (isEmptyData(data)) {
+      const legacy = readLegacyProgressFor(profile.username_key);
+      if (legacy) {
+        data = legacy;
+        await sb.from('user_progress').upsert({ user_id: profile.id, data });
+        clearLegacyMigrated(profile.username_key);
+      }
+    }
+
+    // Гарантируем роль admin по серверному app_metadata/profiles
+    const isAdminFlag = profile.role === 'admin' && (authUser.app_metadata && authUser.app_metadata.role === 'admin');
+    currentUser = {
+      id: profile.id,
+      key: profile.username_key,
+      displayName: profile.display_name,
+      role: isAdminFlag ? 'admin' : profile.role,
+      createdAt: profile.created_at,
+      lastLoginAt: profile.last_login_at,
+      data
+    };
+
+    if (currentUser.role === 'admin') {
+      await adminRefreshUsers();
+    } else {
+      adminUsersCache = [];
+    }
+    return currentUser;
+  }
+
+  async function flushSave() {
+    if (!sb || !currentUser) return;
+    if (syncTimer) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
+    }
+    if (syncInFlight) {
+      syncPending = true;
+      return;
+    }
+    syncInFlight = true;
+    notifySync('saving');
+    try {
+      const snapshot = clone(currentUser.data);
+      const { error } = await sb
+        .from('user_progress')
+        .upsert({ user_id: currentUser.id, data: snapshot });
+      if (error) {
+        notifySync('error', error.message);
+      } else {
+        notifySync('saved');
+      }
+    } catch (e) {
+      notifySync('error', e && e.message ? e.message : 'Нет связи с Supabase');
+    } finally {
+      syncInFlight = false;
+      if (syncPending) {
+        syncPending = false;
+        flushSave();
+      }
+    }
+  }
+
+  function scheduleSave() {
+    if (!sb || !currentUser) return;
+    if (syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(flushSave, 450);
+  }
+
+  // Сохранение перед закрытием/сворачиванием вкладки
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && syncTimer) flushSave();
+  });
+  window.addEventListener('beforeunload', () => {
+    if (syncTimer) flushSave();
+  });
+
+  // ===== Init & Auth API =====
+  async function init() {
+    if (!sb) {
+      return { ok: false, error: 'Библиотека Supabase не загрузилась. Проверьте подключение к интернету.' };
+    }
+    try {
+      const { data: sessData, error } = await sb.auth.getSession();
+      if (error || !sessData || !sessData.session) {
+        currentUser = null;
+        return { ok: true, authenticated: false };
+      }
+      await loadProfileAndData(sessData.session.user);
+      return { ok: true, authenticated: true, user: currentUser };
+    } catch (e) {
+      currentUser = null;
+      return { ok: true, authenticated: false, error: e.message };
+    }
+  }
+
+  async function login(username, password) {
+    if (!sb) return { ok: false, error: 'Supabase недоступен. Проверьте интернет.' };
     const key = normUserKey(username);
     if (!key) return { ok: false, error: 'Введите имя пользователя.' };
     if (!password) return { ok: false, error: 'Введите пароль.' };
-    const u = users[key];
-    if (!u) return { ok: false, error: 'Пользователь не найден. Нажмите «Регистрация», чтобы создать профиль.' };
-    if (u.passHash !== hashPassword(key, password)) {
-      return { ok: false, error: 'Неверный пароль.' };
+
+    const email = usernameToEmail(key);
+    const { data, error } = await sb.auth.signInWithPassword({ email, password });
+    if (error || !data || !data.user) {
+      return { ok: false, error: 'Неверное имя или пароль.' };
     }
-    currentUserKey = key;
-    u.lastLoginAt = Date.now();
-    saveUsers(users);
-    try { localStorage.setItem(SESSION_KEY, key); } catch (e) {}
-    return { ok: true, user: u };
+
+    try {
+      const nowIso = new Date().toISOString();
+      await sb.from('profiles').update({ last_login_at: nowIso }).eq('id', data.user.id);
+      await loadProfileAndData(data.user);
+      return { ok: true, user: currentUser };
+    } catch (e) {
+      return { ok: false, error: e.message || 'Не удалось загрузить профиль.' };
+    }
   }
 
-  function register(username, password, passwordConfirm) {
+  async function register(username, password, passwordConfirm) {
+    if (!sb) return { ok: false, error: 'Supabase недоступен. Проверьте интернет.' };
     const displayName = String(username || '').trim().replace(/\s+/g, ' ');
-    const key = normUserKey(displayName);
-    if (displayName.length < 2) return { ok: false, error: 'Имя должно быть минимум 2 символа.' };
-    if (displayName.length > 32) return { ok: false, error: 'Имя слишком длинное (макс. 32 символа).' };
-    if (String(password || '').length < 3) return { ok: false, error: 'Пароль должен быть минимум 3 символа.' };
+    if (displayName.length < 2 || displayName.length > 32) {
+      return { ok: false, error: 'Имя должно быть от 2 до 32 символов.' };
+    }
+    if (String(password || '').length < 6) {
+      return { ok: false, error: 'Пароль должен быть минимум 6 символов.' };
+    }
     if (passwordConfirm !== undefined && password !== passwordConfirm) {
       return { ok: false, error: 'Пароли не совпадают.' };
     }
-    if (users[key]) return { ok: false, error: 'Пользователь с таким именем уже существует.' };
 
-    users[key] = {
-      key,
-      displayName,
-      role: 'user',
-      passHash: hashPassword(key, password),
-      createdAt: Date.now(),
-      lastLoginAt: Date.now(),
-      data: clone(DEFAULT_DATA)
-    };
-    currentUserKey = key;
-    saveUsers(users);
-    try { localStorage.setItem(SESSION_KEY, key); } catch (e) {}
-    return { ok: true, user: users[key] };
+    const regRes = await callEdgeFunction({ action: 'register', username: displayName, password }, false);
+    if (!regRes.ok) return regRes;
+    return login(displayName, password);
   }
 
-  function logout() {
-    currentUserKey = null;
-    try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
+  async function logout() {
+    await flushSave();
+    currentUser = null;
+    adminUsersCache = [];
+    if (sb) {
+      try { await sb.auth.signOut(); } catch (e) {}
+    }
   }
 
-  function changePassword(oldPass, newPass, confirmPass) {
-    const u = currentUser();
-    if (!u) return { ok: false, error: 'Нет активного профиля.' };
-    if (u.passHash !== hashPassword(u.key, oldPass)) return { ok: false, error: 'Текущий пароль указан неверно.' };
-    if (String(newPass || '').length < 3) return { ok: false, error: 'Новый пароль должен быть минимум 3 символа.' };
+  async function changePassword(oldPass, newPass, confirmPass) {
+    if (!sb || !currentUser) return { ok: false, error: 'Нет активного профиля.' };
+    if (String(newPass || '').length < 6) return { ok: false, error: 'Новый пароль должен быть минимум 6 символов.' };
     if (confirmPass !== undefined && newPass !== confirmPass) return { ok: false, error: 'Новые пароли не совпадают.' };
-    u.passHash = hashPassword(u.key, newPass);
-    saveUsers(users);
+
+    // Подтверждаем текущий пароль повторным входом
+    const email = usernameToEmail(currentUser.key);
+    const { error: checkErr } = await sb.auth.signInWithPassword({ email, password: oldPass });
+    if (checkErr) return { ok: false, error: 'Текущий пароль указан неверно.' };
+
+    const { error } = await sb.auth.updateUser({ password: newPass });
+    if (error) return { ok: false, error: error.message };
     return { ok: true };
   }
 
   // ===== Admin API =====
-  function requireAdmin() {
-    const u = currentUser();
-    return !!(u && u.role === 'admin');
+  function isAdmin() {
+    return !!(currentUser && currentUser.role === 'admin');
   }
 
-  function adminCreateUser(username, password) {
-    if (!requireAdmin()) return { ok: false, error: 'Недостаточно прав.' };
-    const displayName = String(username || '').trim().replace(/\s+/g, ' ');
-    const key = normUserKey(displayName);
-    if (displayName.length < 2) return { ok: false, error: 'Имя минимум 2 символа.' };
-    if (String(password || '').length < 3) return { ok: false, error: 'Пароль минимум 3 символа.' };
-    if (users[key]) return { ok: false, error: 'Такой пользователь уже существует.' };
-    users[key] = {
-      key,
-      displayName,
-      role: 'user',
-      passHash: hashPassword(key, password),
-      createdAt: Date.now(),
-      lastLoginAt: null,
-      data: clone(DEFAULT_DATA)
-    };
-    saveUsers(users);
-    return { ok: true, user: users[key] };
+  async function adminRefreshUsers() {
+    if (!sb || !isAdmin()) {
+      adminUsersCache = [];
+      return [];
+    }
+    const { data: profiles, error: pErr } = await sb
+      .from('profiles')
+      .select('id, username_key, display_name, role, created_at, last_login_at')
+      .order('created_at', { ascending: true });
+
+    if (pErr || !profiles) throw new Error(pErr ? pErr.message : 'Ошибка загрузки пользователей.');
+
+    const { data: progressRows, error: prErr } = await sb
+      .from('user_progress')
+      .select('user_id, data, updated_at');
+
+    if (prErr) throw new Error(prErr.message);
+
+    const progMap = new Map();
+    (progressRows || []).forEach(r => progMap.set(r.user_id, r));
+
+    adminUsersCache = profiles.map(p => {
+      const pr = progMap.get(p.id);
+      const data = sanitizeData(pr ? pr.data : {});
+      return {
+        id: p.id,
+        key: p.username_key,
+        displayName: p.display_name,
+        role: p.role,
+        createdAt: p.created_at,
+        lastLoginAt: p.last_login_at,
+        updatedAt: pr ? pr.updated_at : null,
+        readiness: computeReadinessFor(data),
+        data
+      };
+    });
+    return adminUsersCache;
   }
 
-  function adminResetPassword(targetKey, newPassword) {
-    if (!requireAdmin()) return { ok: false, error: 'Недостаточно прав.' };
-    const u = users[targetKey];
-    if (!u) return { ok: false, error: 'Пользователь не найден.' };
-    if (String(newPassword || '').length < 3) return { ok: false, error: 'Пароль минимум 3 символа.' };
-    u.passHash = hashPassword(targetKey, newPassword);
-    saveUsers(users);
+  async function adminCreateUser(username, password) {
+    if (!isAdmin()) return { ok: false, error: 'Недостаточно прав.' };
+    const res = await callEdgeFunction({ action: 'admin_create_user', username, password }, true);
+    if (!res.ok) return res;
+    await adminRefreshUsers();
+    return { ok: true, user: { id: res.userId, key: res.usernameKey, displayName: res.displayName } };
+  }
+
+  async function adminResetPassword(userId, newPassword) {
+    if (!isAdmin()) return { ok: false, error: 'Недостаточно прав.' };
+    return callEdgeFunction({ action: 'admin_reset_password', userId, password: newPassword }, true);
+  }
+
+  async function adminDeleteUser(userId) {
+    if (!isAdmin()) return { ok: false, error: 'Недостаточно прав.' };
+    const res = await callEdgeFunction({ action: 'admin_delete_user', userId }, true);
+    if (!res.ok) return res;
+    await adminRefreshUsers();
     return { ok: true };
-  }
-
-  function adminDeleteUser(targetKey) {
-    if (!requireAdmin()) return { ok: false, error: 'Недостаточно прав.' };
-    if (targetKey === ADMIN_KEY) return { ok: false, error: 'Нельзя удалить главного администратора.' };
-    if (!users[targetKey]) return { ok: false, error: 'Пользователь не найден.' };
-    delete users[targetKey];
-    saveUsers(users);
-    return { ok: true };
-  }
-
-  function adminListUsers() {
-    if (!requireAdmin()) return [];
-    return Object.values(users).map(u => ({
-      key: u.key,
-      displayName: u.displayName,
-      role: u.role,
-      createdAt: u.createdAt,
-      lastLoginAt: u.lastLoginAt,
-      readiness: computeReadinessFor(u.data),
-      data: u.data
-    }));
   }
 
   function adminExportAll() {
-    if (!requireAdmin()) return '{}';
-    return JSON.stringify(users, null, 2);
+    if (!isAdmin()) return '[]';
+    return JSON.stringify(adminUsersCache, null, 2);
   }
 
-  // ===== Scoring helpers (reusable for any user's data!) =====
+  // ===== Scoring helpers =====
   function computeTopicScoreFor(data, topicId) {
     const os = data.openStats && data.openStats[topicId];
     const qs = data.quizStats && data.quizStats[topicId];
@@ -342,12 +430,9 @@
     }
 
     return {
-      pct,
-      status,
-      openPct,
+      pct, status, openPct,
       openAttempts: os ? os.attempts : 0,
-      quizPct,
-      rating,
+      quizPct, rating,
       attempts: qs ? qs.total : 0,
       correct: qs ? qs.correct : 0
     };
@@ -359,18 +444,10 @@
     const cliList = window.CLI_LABS || [];
     const fcList = window.FLASHCARDS_DATA || [];
 
-    let theorySum = 0;
-    let covered = 0;
-    let weakCount = 0;
-    let midCount = 0;
-    let goodCount = 0;
-
+    let theorySum = 0, covered = 0, weakCount = 0, midCount = 0, goodCount = 0;
     theoryList.forEach(t => {
       const s = computeTopicScoreFor(data, t.id);
-      if (s.pct !== null) {
-        covered++;
-        theorySum += s.pct;
-      }
+      if (s.pct !== null) { covered++; theorySum += s.pct; }
       if (s.status === 'good') goodCount++;
       else if (s.status === 'mid') midCount++;
       else if (s.status === 'weak') weakCount++;
@@ -411,54 +488,62 @@
     };
   }
 
+  function currentData() {
+    return currentUser ? currentUser.data : clone(DEFAULT_DATA);
+  }
+
   window.Store = {
+    isCloud: true,
+    init,
+    onSyncChange: fn => { syncListeners.push(fn); },
+    getLastSyncError: () => lastSyncError,
+    flushSave,
     // Auth
-    isAuthenticated: () => !!currentUser(),
-    getUser: () => currentUser(),
-    isAdmin: requireAdmin,
+    isAuthenticated: () => !!currentUser,
+    getUser: () => currentUser,
+    isAdmin,
     login,
     register,
     logout,
     changePassword,
     // Admin
-    adminListUsers,
+    adminListUsers: () => adminUsersCache.slice(),
+    adminRefreshUsers,
     adminCreateUser,
     adminResetPassword,
     adminDeleteUser,
     adminExportAll,
-    // Theme (global)
+    // Theme
     getTheme,
     setTheme,
-    // Per-user data API (backward-compatible)
-    get: () => currentData(),
-    save: saveCurrent,
+    // Per-user data API
+    get: currentData,
+    save: scheduleSave,
     reset() {
-      const u = currentUser();
-      if (!u) return;
-      u.data = clone(DEFAULT_DATA);
-      saveCurrent();
+      if (!currentUser) return;
+      currentUser.data = clone(DEFAULT_DATA);
+      flushSave();
     },
     exportJson() {
       return JSON.stringify(currentData(), null, 2);
     },
     importJson(raw) {
-      const u = currentUser();
-      if (!u) return;
+      if (!currentUser) return;
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object') throw new Error('Invalid format');
-      u.data = sanitizeData(parsed);
-      saveCurrent();
+      currentUser.data = sanitizeData(parsed);
+      flushSave();
     },
     setSelfRating(topicId, rating) {
       const data = currentData();
       if (data.selfRatings[topicId] === rating) delete data.selfRatings[topicId];
       else data.selfRatings[topicId] = rating;
-      saveCurrent();
+      scheduleSave();
     },
     setNote(topicId, text) {
       const data = currentData();
       data.notes[topicId] = text;
-      saveCurrent();
+      scheduleSave();
     },
     recordOpenAnswer(topicId, pct) {
       const data = currentData();
@@ -469,7 +554,7 @@
         bestPct: Math.max(prev.bestPct, pct),
         attempts: prev.attempts + 1
       };
-      saveCurrent();
+      scheduleSave();
     },
     recordQuizAnswer(question, isCorrect) {
       const data = currentData();
@@ -490,7 +575,7 @@
       } else {
         data.mistakes = data.mistakes.filter(id => id !== question.id);
       }
-      saveCurrent();
+      scheduleSave();
     },
     markPracticalSolved(problemId, solved) {
       const data = currentData();
@@ -500,33 +585,32 @@
         attempts: prev.attempts + 1,
         lastAt: Date.now()
       };
-      saveCurrent();
+      scheduleSave();
     },
     incRandomPractical() {
       const data = currentData();
       data.randomPracticalCount = (data.randomPracticalCount || 0) + 1;
-      saveCurrent();
+      scheduleSave();
     },
     markCliCompleted(labId, mode) {
       const data = currentData();
       data.cliCompleted[labId] = { completed: true, mode: mode || 'build', at: Date.now() };
-      saveCurrent();
+      scheduleSave();
     },
     rateFlashcard(cardId, rating) {
       const data = currentData();
       data.flashcards[cardId] = rating;
-      saveCurrent();
+      scheduleSave();
     },
     pushExamResult(entry) {
       const data = currentData();
       data.examHistory.unshift(entry);
       if (data.examHistory.length > 30) data.examHistory = data.examHistory.slice(0, 30);
-      saveCurrent();
+      scheduleSave();
     },
     getTopicScore: topicId => computeTopicScoreFor(currentData(), topicId),
     getOverallReadiness: () => computeReadinessFor(currentData()),
     computeTopicScoreFor,
-    computeReadinessFor,
-    _sha256: sha256Hex
+    computeReadinessFor
   };
 })();

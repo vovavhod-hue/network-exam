@@ -140,7 +140,8 @@
   <!-- Hidden file input for progress import -->
   <input type="file" id="importProgressInput" accept=".json,application/json" hidden />
 
-  <!-- Classic offline-safe scripts (works via file:// and http://) -->
+  <!-- Classic offline-safe scripts + pinned Supabase JS v2 for cloud profiles -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.min.js"></script>
   <script src="data/theory.js"></script>
   <script src="data/quiz.js"></script>
   <script src="data/flashcards.js"></script>
