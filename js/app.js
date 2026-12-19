@@ -2535,7 +2535,17 @@
     shell.hidden = true;
     gate.innerHTML = `<div class="auth-card" style="text-align:center"><h2 style="margin:0 0 8px">Сетевой Экзамен</h2><p class="text-soft" style="margin:0">Подключение к облачной базе Supabase…</p></div>`;
 
-    await Store.init();
+    try {
+      const initRes = await Promise.race([
+        Store.init(),
+        new Promise(resolve => setTimeout(() => resolve({ ok: false, error: 'Истекло время ожидания ответа от Supabase.' }), 7500))
+      ]);
+      if (initRes && !initRes.ok && initRes.error) {
+        ui.authError = initRes.error;
+      }
+    } catch (err) {
+      ui.authError = err && err.message ? err.message : 'Ошибка инициализации.';
+    }
 
     $$('.nav-item').forEach(btn => btn.onclick = () => navigate(btn.dataset.view));
     $('#quickDiagnosticBtn').onclick = () => navigate('exam');

@@ -61,7 +61,9 @@
         auth: {
           persistSession: true,
           autoRefreshToken: true,
-          detectSessionInUrl: false
+          detectSessionInUrl: false,
+          // Защита от зависания navigator.locks при нескольких открытых вкладках (в т.ч. в Яндекс Браузере)
+          lock: async (_name, _acquireTimeout, fn) => await fn()
         }
       })
     : null;
@@ -246,22 +248,40 @@
     if (syncTimer) flushSave();
   });
 
+  function withTimeout(promise, ms, msg) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(msg)), ms);
+      Promise.resolve(promise).then(
+        v => { clearTimeout(t); resolve(v); },
+        e => { clearTimeout(t); reject(e); }
+      );
+    });
+  }
+
   // ===== Init & Auth API =====
   async function init() {
     if (!sb) {
-      return { ok: false, error: 'Библиотека Supabase не загрузилась. Проверьте подключение к интернету.' };
+      return { ok: false, error: 'Не удалось загрузить библиотеку Supabase. Проверьте интернет или отключите блокировщик для cdn.jsdelivr.net.' };
     }
     try {
-      const { data: sessData, error } = await sb.auth.getSession();
+      const { data: sessData, error } = await withTimeout(
+        sb.auth.getSession(),
+        6000,
+        'Таймаут подключения к Supabase (6 сек).'
+      );
       if (error || !sessData || !sessData.session) {
         currentUser = null;
         return { ok: true, authenticated: false };
       }
-      await loadProfileAndData(sessData.session.user);
+      await withTimeout(
+        loadProfileAndData(sessData.session.user),
+        8000,
+        'Таймаут загрузки профиля из Supabase.'
+      );
       return { ok: true, authenticated: true, user: currentUser };
     } catch (e) {
       currentUser = null;
-      return { ok: true, authenticated: false, error: e.message };
+      return { ok: false, authenticated: false, error: e && e.message ? e.message : 'Ошибка подключения к Supabase.' };
     }
   }
 
