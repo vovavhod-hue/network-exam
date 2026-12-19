@@ -1,0 +1,2043 @@
+// Main SPA Controller — «Сетевой Экзамен»
+(function () {
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function shuffle(arr) {
+    const a = arr.slice();
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  }
+
+  function toast(msg, ms = 2600) {
+    const stack = $('#toastStack');
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = msg;
+    stack.appendChild(el);
+    setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity 0.2s'; }, ms);
+    setTimeout(() => el.remove(), ms + 250);
+  }
+
+  function highlightCli(text) {
+    return esc(text)
+      .split('\n')
+      .map(line => {
+        const idx = line.indexOf('!');
+        if (idx === -1) return line;
+        return line.slice(0, idx) + `<span class="cm">${line.slice(idx)}</span>`;
+      })
+      .join('\n');
+  }
+
+  // ===== View Metadata =====
+  const VIEW_META = {
+    dashboard: { title: 'Дашборд готовности', sub: 'Честная оценка по 22 билетам (суть ответов) и 6 практическим задачам' },
+    exam: { title: 'Экзаменационный билет (2 + 1)', sub: '2 развёрнутых вопроса по сути + 1 практическая задача — как на реальном экзамене' },
+    theory: { title: 'Экзаменационные билеты (22)', sub: 'Потренируйте письменный ответ с автопроверкой сути по каждому вопросу' },
+    practice: { title: 'Практикум: подсети и VLSM', sub: '6 официальных задач + генератор бесконечных тренировок с проверкой' },
+    cli: { title: 'CLI-тренажёр (Cisco IOS)', sub: 'Пошаговая сборка и ручной ввод команд для Q7, Q8, Q11, Q14, Q15, Q18, Q19' },
+    flashcards: { title: 'Карточки для запоминания', sub: '49 быстрых карточек: порты, OSI, AD, STP, формулы и команды' },
+    cheatsheet: { title: 'Шпаргалка к экзамену', sub: 'Компактные сводные таблицы (удобно распечатать или сохранить в PDF)' },
+    quiz: { title: 'Тест-разминка (опционально)', sub: 'На экзамене теста нет — используйте для быстрой проверки терминов и портов' }
+  };
+
+  function countWords(text) {
+    const clean = String(text || '').trim();
+    return clean ? clean.split(/\s+/).filter(Boolean).length : 0;
+  }
+
+  function renderEssencePanelHtml(grade, opts = {}) {
+    if (!grade) return '';
+    const barCls = grade.status === 'good' ? 'good' : grade.status === 'mid' ? 'mid' : 'low';
+    const items = [
+      ...grade.hit.map(c => `
+        <div class="essence-item hit">
+          <span class="essence-icon">✓</span>
+          <div><b>${esc(c.label)}</b> — суть отражена</div>
+        </div>
+      `),
+      ...grade.missed.map(c => `
+        <div class="essence-item miss">
+          <span class="essence-icon">!</span>
+          <div>
+            <b>${esc(c.label)}</b> — не хватает в ответе
+            <span class="essence-tip">${esc(c.tip)}</span>
+          </div>
+        </div>
+      `)
+    ].join('');
+
+    return `
+      <div class="essence-panel ${grade.status}">
+        <div class="row-wrap" style="justify-content:space-between">
+          <div>
+            <strong>Раскрытие сути: ${grade.pct}% (${grade.points}/2 балла)</strong>
+            <div class="text-sm text-muted">${esc(grade.verdict)}</div>
+          </div>
+          <span class="chip ${grade.status === 'good' ? 'green' : grade.status === 'mid' ? 'amber' : 'red'}">
+            ${grade.hit.length} из ${grade.hit.length + grade.missed.length} мыслей
+          </span>
+        </div>
+        <div class="progress-track mt-8"><div class="progress-fill ${barCls}" style="width:${grade.pct}%"></div></div>
+        <div class="essence-list">${items}</div>
+        ${opts.showNote !== false ? `<div class="text-sm text-soft mt-8">Проверка ищет ключевые смысловые блоки и связи по-русски. Если вы выразили мысль иначе — можете скорректировать оценку вручную.</div>` : ''}
+      </div>
+    `;
+  }
+
+  // ===== App UI State (ephemeral) =====
+  let currentView = 'dashboard';
+
+  const ui = {
+    // Quiz
+    quizSession: null, // { title, questions, index, selected, answered, results: [] }
+    // Theory
+    theoryModule: 'all',
+    theoryStatus: 'all',
+    theorySearch: '',
+    theoryOralMode: true,
+    theoryExpanded: new Set(),
+    theoryRevealed: new Set(),
+    theoryEssence: {},
+    // Practice
+    practiceId: 'p1',
+    randomProblem: null,
+    classfulState: { cls: '', impossible: false, mask: '', sBits: '', hBits: '', result: null, showHint: false, showSolution: false },
+    vlsmState: { rows: [{},{},{}], result: null, showHint: false, showSolution: false },
+    // CLI
+    cliLabId: 'cli-ssh',
+    cliMode: 'build', // 'build' | 'type'
+    cliStep: 0,
+    cliChips: [],
+    cliLog: [],
+    cliWrongFlash: null,
+    // Flashcards
+    fcCat: 'all',
+    fcOnlyWeak: false,
+    fcList: [],
+    fcIndex: 0,
+    fcFlipped: false,
+    // Exam Simulator (2 open questions + 1 practical task)
+    examPracticeMode: 'any', // 'any' | 'official' | 'classful' | 'vlsm'
+    exam: null,
+    examTimerId: null
+  };
+
+  // ===== Sidebar & Theme =====
+  function applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    $('#themeLabel').textContent = theme === 'dark' ? 'Светлая тема' : 'Тёмная тема';
+  }
+
+  function updateSidebarStats() {
+    const r = Store.getOverallReadiness();
+    $('#srPercent').textContent = `${r.overall}%`;
+    const bar = $('#srBar');
+    bar.style.width = `${r.overall}%`;
+    bar.className = 'progress-fill ' + (r.overall >= 75 ? 'good' : r.overall >= 45 ? 'mid' : r.overall > 0 ? 'low' : '');
+    $('#srMeta').textContent = `Темы: ${r.covered}/${r.totalTheory} · Задачи: ${r.practicalSolved}/${r.totalPractical} · CLI: ${r.cliSolved}/${r.totalCli}`;
+
+    const bm = $('#badgeMistakes');
+    if (r.mistakesCount > 0) {
+      bm.hidden = false;
+      bm.textContent = r.mistakesCount;
+    } else {
+      bm.hidden = true;
+    }
+    $('#badgePractical').textContent = `${r.practicalSolved}/${r.totalPractical}`;
+    $('#badgeCli').textContent = `${r.cliSolved}/${r.totalCli}`;
+  }
+
+  function stopExamTimer() {
+    if (ui.examTimerId) {
+      clearInterval(ui.examTimerId);
+      ui.examTimerId = null;
+    }
+  }
+
+  function micIconSvg(listening) {
+    if (listening) {
+      return '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
+    }
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>';
+  }
+
+  function micBtnHtml(key) {
+    const active = window.VoiceDictation && VoiceDictation.getActiveKey() === key;
+    return `<button class="btn btn-sm btn-mic ${active ? 'listening' : ''}" type="button" data-mic="${esc(key)}" title="Диктовать ответ голосом (ru-RU)">${micIconSvg(active)}<span>${active ? 'Стоп (слушаю…)' : 'Надиктовать'}</span></button>`;
+  }
+
+  function voiceInterimHtml(key) {
+    return `<div class="voice-interim" data-interim="${esc(key)}" hidden><span class="voice-dot"></span><span data-interim-text="${esc(key)}">Слушаю… говорите по-русски</span></div>`;
+  }
+
+  function syncMicUi(root, activeKey) {
+    $$('[data-mic]', root).forEach(btn => {
+      const k = btn.dataset.mic;
+      const isAct = k === activeKey;
+      btn.classList.toggle('listening', isAct);
+      btn.innerHTML = `${micIconSvg(isAct)}<span>${isAct ? 'Стоп (слушаю…)' : 'Надиктовать'}</span>`;
+    });
+    $$('[data-interim]', root).forEach(box => {
+      const k = box.dataset.interim;
+      box.hidden = k !== activeKey;
+      if (k !== activeKey) {
+        const span = $(`[data-interim-text="${k}"]`, root);
+        if (span) span.textContent = 'Слушаю… говорите по-русски';
+      }
+    });
+  }
+
+  function bindMicButtons(root, onFinalAppend) {
+    if (!window.VoiceDictation) return;
+    syncMicUi(root, VoiceDictation.getActiveKey());
+    $$('[data-mic]', root).forEach(btn => {
+      btn.onclick = () => {
+        const key = btn.dataset.mic;
+        VoiceDictation.start(key, {
+          onFinal(k, text) {
+            onFinalAppend(k, text);
+          },
+          onInterim(k, text, forceShow) {
+            const box = $(`[data-interim="${k}"]`, root);
+            const span = $(`[data-interim-text="${k}"]`, root);
+            if (!box || !span) return;
+            const visible = forceShow === true || (forceShow !== false && VoiceDictation.getActiveKey() === k);
+            box.hidden = !visible;
+            if (visible) {
+              span.textContent = text ? text : 'Слушаю… говорите по-русски';
+            }
+          },
+          onStateChange(activeKey) {
+            syncMicUi(root, activeKey);
+          },
+          onError(msg) {
+            toast(msg, 5200);
+          }
+        });
+      };
+    });
+  }
+
+  function navigate(view) {
+    if (!VIEW_META[view]) return;
+    if (window.VoiceDictation) VoiceDictation.stop();
+    currentView = view;
+    $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === view));
+    $('#pageTitle').textContent = VIEW_META[view].title;
+    $('#pageSubtitle').textContent = VIEW_META[view].sub;
+    closeMobileMenu();
+    render();
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }
+
+  function closeMobileMenu() {
+    $('#sidebar').classList.remove('open');
+    $('#sidebarBackdrop').classList.remove('open');
+  }
+
+  function render() {
+    updateSidebarStats();
+    const root = $('#viewContainer');
+    if (currentView === 'dashboard') renderDashboard(root);
+    else if (currentView === 'quiz') renderQuiz(root);
+    else if (currentView === 'theory') renderTheory(root);
+    else if (currentView === 'practice') renderPractice(root);
+    else if (currentView === 'cli') renderCli(root);
+    else if (currentView === 'flashcards') renderFlashcards(root);
+    else if (currentView === 'cheatsheet') renderCheatsheet(root);
+    else if (currentView === 'exam') renderExam(root);
+  }
+
+  // =========================================================
+  // 1. DASHBOARD
+  // =========================================================
+  function renderDashboard(root) {
+    const r = Store.getOverallReadiness();
+    const state = Store.get();
+    const circ = 2 * Math.PI * 68;
+    const offset = circ - (r.overall / 100) * circ;
+    let ringColor = '#2563eb';
+    let verdict = 'Вытяните первый пробный билет (2 + 1)';
+    let advice = 'На реальном экзамене нужно отвечать развёрнуто, а не выбирать варианты в тесте. Вытяните билет из 2 вопросов + 1 практической задачи или тренируйте ответы по отдельным билетам — сайт проверит, раскрыта ли главная суть.';
+    if (r.overall >= 80) {
+      ringColor = '#059669';
+      verdict = 'Отличная готовность к экзамену!';
+      advice = 'Вы уверенно владеете теорией и практикой. Пройдите пару случайных билетов в симуляторе экзамена и порешайте рандомный VLSM для закрепления.';
+    } else if (r.overall >= 55) {
+      ringColor = '#d97706';
+      verdict = 'Хорошая база, но есть пробелы';
+      advice = 'Сосредоточьтесь на красных и жёлтых плитках ниже, а также дорешайте оставшиеся официальные задачи по подсетям и CLI-лабы.';
+    } else if (r.covered > 0 || r.practicalSolved > 0 || r.cliSolved > 0) {
+      ringColor = '#dc2626';
+      verdict = 'Пока рано на экзамен — есть слабые зоны';
+      advice = 'Не переживайте: начните с блока «Что повторить прямо сейчас», разберите конспекты слабых вопросов и прорешайте все 6 практических задач.';
+    }
+
+    // Priority list: weak first, then mid, then untested
+    const scored = THEORY_DATA.map(t => ({ topic: t, s: Store.getTopicScore(t.id) }));
+    const priority = scored
+      .filter(x => x.s.status !== 'good')
+      .sort((a, b) => {
+        const order = { weak: 0, mid: 1, none: 2 };
+        if (order[a.s.status] !== order[b.s.status]) return order[a.s.status] - order[b.s.status];
+        return (a.s.pct ?? 50) - (b.s.pct ?? 50);
+      })
+      .slice(0, 6);
+
+    const theoryTiles = scored.map(({ topic, s }) => `
+      <button class="heat-tile state-${s.status}" data-open-topic="${topic.id}" title="Q${topic.id}: ${esc(topic.title)}">
+        <span class="ht-id">Q${topic.id}</span>
+        <span class="ht-val">${s.pct !== null ? s.pct + '%' : '—'}</span>
+      </button>
+    `).join('');
+
+    const practicalTiles = PRACTICAL_DATA.problems.map(p => {
+      const done = state.practicalSolved[p.id] && state.practicalSolved[p.id].solved;
+      const att = state.practicalSolved[p.id] ? state.practicalSolved[p.id].attempts : 0;
+      const st = done ? 'good' : att > 0 ? 'weak' : 'none';
+      return `
+        <button class="heat-tile state-${st}" data-open-practical="${p.id}" title="${esc(p.prompt)}">
+          <span class="ht-id">П${p.num}</span>
+          <span class="ht-val">${done ? 'Решено' : att > 0 ? 'Ошибка' : '—'}</span>
+        </button>
+      `;
+    }).join('');
+
+    const historyHtml = state.examHistory.length
+      ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>Дата</th><th>Результат</th><th>Процент</th><th>Оценка</th></tr></thead><tbody>
+          ${state.examHistory.slice(0, 6).map(h => `
+            <tr>
+              <td class="mono text-sm">${esc(h.date)}</td>
+              <td class="mono">${h.score} / ${h.max}</td>
+              <td><span class="chip ${h.pct >= 75 ? 'green' : h.pct >= 50 ? 'amber' : 'red'}">${h.pct}%</span></td>
+              <td>${esc(h.label)}</td>
+            </tr>`).join('')}
+        </tbody></table></div>`
+      : `<div class="empty-state">Вы ещё не сдавали пробный экзамен. Запустите симулятор, чтобы получить реалистичную проверку!</div>`;
+
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card hero-card">
+          <div class="ring-wrap">
+            <svg viewBox="0 0 160 160">
+              <circle class="ring-bg" cx="80" cy="80" r="68"></circle>
+              <circle class="ring-fg" cx="80" cy="80" r="68" stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" style="stroke:${ringColor}"></circle>
+            </svg>
+            <div class="ring-center">
+              <strong style="color:${ringColor}">${r.overall}%</strong>
+              <span>готовность</span>
+            </div>
+          </div>
+          <div class="hero-body">
+            <h2>${verdict}</h2>
+            <p>${advice}</p>
+            <div class="row-wrap">
+              <button class="btn btn-primary" id="heroExamBtn">Вытянуть билет (2 вопроса + 1 практика)</button>
+              <button class="btn" id="heroTheoryBtn">Тренировать ответы (22)</button>
+              <button class="btn" id="heroPracticeBtn">Решать подсети</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-4">
+          <div class="card stat-card">
+            <span class="stat-label">Теория / суть (вес 65%)</span>
+            <span class="stat-value">${r.theoryPct}%</span>
+            <span class="stat-sub">Проверено ${r.covered} из ${r.totalTheory} билетов</span>
+          </div>
+          <div class="card stat-card">
+            <span class="stat-label">Подсети и VLSM (вес 25%)</span>
+            <span class="stat-value">${r.practicalSolved}/${r.totalPractical}</span>
+            <span class="stat-sub">Официальных задач + ${state.randomPracticalCount || 0} трен.</span>
+          </div>
+          <div class="card stat-card">
+            <span class="stat-label">CLI-лабы (вес 10%)</span>
+            <span class="stat-value">${r.cliSolved}/${r.totalCli}</span>
+            <span class="stat-sub">Cisco IOS + FTP/TFTP</span>
+          </div>
+          <div class="card stat-card">
+            <span class="stat-label">Сдано билетов (2+1)</span>
+            <span class="stat-value">${state.examHistory.length}</span>
+            <span class="stat-sub">${state.examHistory.length ? `Последний: ${state.examHistory[0].pct}% (${state.examHistory[0].label})` : 'Проверьте себя в реальном формате'}</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Карта знаний по всем вопросам экзамена</h3>
+              <p class="card-subtitle">Нажмите на любую плитку Q1–Q23 или П1–П6, чтобы сразу перейти к теме или задаче</p>
+            </div>
+            <div class="legend">
+              <span class="legend-item"><span class="legend-dot"></span>Не проверено</span>
+              <span class="legend-item"><span class="legend-dot weak"></span>Слабо (&lt;45%)</span>
+              <span class="legend-item"><span class="legend-dot mid"></span>Средне (45–74%)</span>
+              <span class="legend-item"><span class="legend-dot good"></span>Уверенно (≥75%)</span>
+            </div>
+          </div>
+          <div class="text-sm text-soft mb-8">Теоретические вопросы (22, без Q22 и Q24–Q26)</div>
+          <div class="heatmap mb-16">${theoryTiles}</div>
+          <div class="text-sm text-soft mb-8">Практические задачи (6): П1–П3 классовая, П4–П6 VLSM</div>
+          <div class="heatmap">${practicalTiles}</div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Что повторить прямо сейчас</h3>
+                <p class="card-subtitle">Темы, которые сильнее всего тянут оценку вниз</p>
+              </div>
+              <button class="btn btn-sm" id="drillWeakBtn">Тест по слабым</button>
+            </div>
+            <div class="stack-12">
+              ${priority.length ? priority.map(({ topic, s }) => `
+                <div class="weak-item">
+                  <span class="weak-num ${s.status === 'mid' ? 'mid' : s.status === 'none' ? 'none' : ''}">Q${topic.id}</span>
+                  <div class="weak-info">
+                    <strong>${esc(topic.title)}</strong>
+                    <span>${s.status === 'none' ? 'Ещё не проверялось' : s.status === 'weak' ? `Слабо · ${s.pct}%` : `Нужно закрепить · ${s.pct}%`} · ${esc(topic.source)}</span>
+                  </div>
+                  <button class="btn btn-sm" data-open-topic="${topic.id}">Открыть</button>
+                </div>
+              `).join('') : '<div class="empty-state">Все 22 теоретических билета отмечены уверенно (≥75%)! Вы отлично подготовлены.</div>'}
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">История пробных экзаменов</h3>
+                <p class="card-subtitle">Прогресс хранится локально в браузере (работает офлайн)</p>
+              </div>
+              <button class="btn btn-sm btn-primary" id="histExamBtn">Начать</button>
+            </div>
+            ${historyHtml}
+            <div class="row-wrap mt-16">
+              <button class="btn btn-sm" id="exportBtn">Экспорт прогресса</button>
+              <button class="btn btn-sm" id="importBtn">Импорт JSON</button>
+              <button class="btn btn-sm btn-danger" id="resetBtn">Сбросить прогресс</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $('#heroTheoryBtn').onclick = () => navigate('theory');
+    $('#heroExamBtn').onclick = () => navigate('exam');
+    $('#histExamBtn').onclick = () => navigate('exam');
+    $('#heroPracticeBtn').onclick = () => navigate('practice');
+    $('#drillWeakBtn').onclick = () => startWeakQuiz();
+
+    $$('[data-open-topic]', root).forEach(btn => {
+      btn.onclick = () => openTheoryTopic(Number(btn.dataset.openTopic));
+    });
+    $$('[data-open-practical]', root).forEach(btn => {
+      btn.onclick = () => {
+        ui.practiceId = btn.dataset.openPractical;
+        ui.randomProblem = null;
+        resetPracticeFormState();
+        navigate('practice');
+      };
+    });
+
+    $('#exportBtn').onclick = () => {
+      const blob = new Blob([Store.exportJson()], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `network-exam-progress-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      toast('Прогресс сохранён в JSON');
+    };
+    $('#importBtn').onclick = () => $('#importProgressInput').click();
+    $('#resetBtn').onclick = () => {
+      if (confirm('Точно сбросить весь прогресс (оценки, тесты, задачи, CLI, историю)?')) {
+        Store.reset();
+        render();
+        toast('Прогресс сброшен');
+      }
+    };
+  }
+
+  // =========================================================
+  // 2. QUIZ & DIAGNOSTIC
+  // =========================================================
+  function startQuizSession(title, questions) {
+    if (!questions.length) {
+      toast('Нет подходящих вопросов для этого режима');
+      return;
+    }
+    ui.quizSession = {
+      title,
+      questions: shuffle(questions),
+      index: 0,
+      selected: [],
+      answered: false,
+      results: []
+    };
+    navigate('quiz');
+  }
+
+  function startExpressDiagnostic() {
+    const picked = THEORY_DATA.map(t => {
+      const pool = QUIZ_DATA.filter(q => q.topicId === t.id);
+      return pool[Math.floor(Math.random() * pool.length)];
+    }).filter(Boolean);
+    startQuizSession('Экспресс-диагностика (по 1 вопросу на каждый из 22 билетов)', picked);
+  }
+
+  function startWeakQuiz() {
+    const weakTopics = THEORY_DATA
+      .filter(t => Store.getTopicScore(t.id).status !== 'good')
+      .map(t => t.id);
+    if (!weakTopics.length) {
+      toast('Все темы уже уверенные! Запускаем полный банк.');
+      startQuizSession('Полное повторение (30 случайных вопросов)', shuffle(QUIZ_DATA).slice(0, 30));
+      return;
+    }
+    const pool = QUIZ_DATA.filter(q => weakTopics.includes(q.topicId));
+    startQuizSession(`Тренировка слабых / новых тем (${weakTopics.length} тем)`, shuffle(pool).slice(0, Math.min(24, pool.length)));
+  }
+
+  function renderQuiz(root) {
+    if (!ui.quizSession) {
+      const mistakes = Store.get().mistakes;
+      const weakCount = THEORY_DATA.filter(t => {
+        const st = Store.getTopicScore(t.id).status;
+        return st === 'weak' || st === 'mid';
+      }).length;
+      root.innerHTML = `
+        <div class="stack-16">
+          <div class="grid-3">
+            <div class="quiz-mode-card" id="qzExpress">
+              <span class="chip blue">Рекомендуем для старта</span>
+              <h3>Экспресс-диагностика</h3>
+              <p>22 вопроса — ровно по 1 на каждый актуальный билет экзамена. Моментально строит карту сильных и слабых тем.</p>
+              <span class="text-sm text-muted">~5 минут · 22 вопроса</span>
+            </div>
+            <div class="quiz-mode-card" id="qzWeak">
+              <span class="chip amber">Точечная работа</span>
+              <h3>Слабые и новые темы</h3>
+              <p>Автоматически выбирает вопросы по билетам, где ещё нет уверенного уровня (≥75%).</p>
+              <span class="text-sm text-muted">Слабых/средних сейчас: ${weakCount}</span>
+            </div>
+            <div class="quiz-mode-card" id="qzMistakes">
+              <span class="chip red">Работа над ошибками</span>
+              <h3>Мои ошибки</h3>
+              <p>Повторный проход всех вопросов, на которые вы ранее ответили неверно. Верный ответ удаляет вопрос из списка.</p>
+              <span class="text-sm text-muted">Сейчас в списке: ${mistakes.length}</span>
+            </div>
+            <div class="quiz-mode-card" id="qzM1">
+              <span class="chip">Модуль 1</span>
+              <h3>Основы, протоколы и адресация</h3>
+              <p>Q1–Q6, Q8–Q10, Q20–Q21: топологии, OSI/TCP-IP, HTTP/DNS/DHCP, почта, FTP/TFTP, кабели, IP/MAC/ARP, классы и VLSM.</p>
+              <span class="text-sm text-muted">${QUIZ_DATA.filter(q => THEORY_DATA.find(t => t.id === q.topicId).module === 1).length} вопросов</span>
+            </div>
+            <div class="quiz-mode-card" id="qzM2">
+              <span class="chip">Модуль 2</span>
+              <h3>Коммутация и маршрутизация</h3>
+              <p>Q7, Q11–Q17: Telnet/SSH, VLAN/802.1Q, отказоустойчивость, STP, EtherChannel, статика, динамика, EIGRP vs OSPF.</p>
+              <span class="text-sm text-muted">${QUIZ_DATA.filter(q => THEORY_DATA.find(t => t.id === q.topicId).module === 2).length} вопросов</span>
+            </div>
+            <div class="quiz-mode-card" id="qzM3">
+              <span class="chip">Модуль 3</span>
+              <h3>NAT, ACL и Wi-Fi</h3>
+              <p>Q18–Q19, Q23: NAT/PAT, списки доступа ACL, wildcard-маски и стандарты Wi-Fi.</p>
+              <span class="text-sm text-muted">${QUIZ_DATA.filter(q => THEORY_DATA.find(t => t.id === q.topicId).module === 3).length} вопросов</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Тест по конкретному билету (Q1–Q21, Q23) или весь банк</h3>
+                <p class="card-subtitle">В каждом билете ровно 4 проверочных вопроса</p>
+              </div>
+              <button class="btn btn-primary btn-sm" id="qzAll">Весь банк (88 вопросов)</button>
+            </div>
+            <div class="row-wrap">
+              <select class="select" id="qzTopicSelect" style="max-width:520px">
+                ${THEORY_DATA.map(t => `<option value="${t.id}">Q${t.id}. ${esc(t.title)}</option>`).join('')}
+              </select>
+              <button class="btn" id="qzTopicStart">Начать тест по теме</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      $('#qzExpress').onclick = startExpressDiagnostic;
+      $('#qzWeak').onclick = startWeakQuiz;
+      $('#qzMistakes').onclick = () => {
+        const list = QUIZ_DATA.filter(q => Store.get().mistakes.includes(q.id));
+        if (!list.length) { toast('Список ошибок пуст — отличная работа!'); return; }
+        startQuizSession('Работа над ошибками', list);
+      };
+      $('#qzM1').onclick = () => startQuizSession('Модуль 1: Основы и адресация', QUIZ_DATA.filter(q => THEORY_DATA.find(t => t.id === q.topicId).module === 1));
+      $('#qzM2').onclick = () => startQuizSession('Модуль 2: Коммутация и маршрутизация', QUIZ_DATA.filter(q => THEORY_DATA.find(t => t.id === q.topicId).module === 2));
+      $('#qzM3').onclick = () => startQuizSession('Модуль 3: NAT, ACL и Wi-Fi', QUIZ_DATA.filter(q => THEORY_DATA.find(t => t.id === q.topicId).module === 3));
+      $('#qzAll').onclick = () => startQuizSession('Полный банк (88 вопросов)', QUIZ_DATA);
+      $('#qzTopicStart').onclick = () => {
+        const tid = Number($('#qzTopicSelect').value);
+        startQuizSession(`Проверка билета Q${tid}`, QUIZ_DATA.filter(q => q.topicId === tid));
+      };
+      return;
+    }
+
+    const s = ui.quizSession;
+    // Finished screen
+    if (s.index >= s.questions.length) {
+      const correctCount = s.results.filter(r => r.ok).length;
+      const total = s.questions.length;
+      const pct = Math.round((correctCount / total) * 100);
+      const wrongQs = s.results.filter(r => !r.ok).map(r => r.q);
+      root.innerHTML = `
+        <div class="card quiz-question-card">
+          <div class="card-header">
+            <div>
+              <span class="chip ${pct >= 75 ? 'green' : pct >= 50 ? 'amber' : 'red'}">${pct >= 75 ? 'Отлично' : pct >= 50 ? 'Средне' : 'Нужно повторить'}</span>
+              <h2 class="mt-8" style="margin-bottom:4px">Итог: ${correctCount} из ${total} (${pct}%)</h2>
+              <p class="card-subtitle">${esc(s.title)}</p>
+            </div>
+            <button class="btn" id="qzBackHub">К выбору режима</button>
+          </div>
+          <div class="progress-track mb-16"><div class="progress-fill ${pct >= 75 ? 'good' : pct >= 50 ? 'mid' : 'low'}" style="width:${pct}%"></div></div>
+          ${wrongQs.length ? `
+            <h3 class="card-title mb-8">Вопросы с ошибками (${wrongQs.length}):</h3>
+            <div class="stack-12 mb-16">
+              ${wrongQs.map(q => `
+                <div class="result-box err">
+                  <div class="row-wrap" style="justify-content:space-between">
+                    <strong>Q${q.topicId}: ${esc(q.prompt)}</strong>
+                    <button class="btn btn-sm" data-goto-topic="${q.topicId}">Конспект Q${q.topicId}</button>
+                  </div>
+                  <div class="text-sm mt-8"><b>Верно:</b> ${q.answer.map(i => esc(q.options[i])).join('; ')}</div>
+                  <div class="text-sm text-muted mt-8">${esc(q.explanation)}</div>
+                </div>
+              `).join('')}
+            </div>
+          ` : '<div class="result-box ok mb-16"><b>Безупречно!</b> Ни одной ошибки в этой сессии.</div>'}
+          <div class="row-wrap">
+            ${wrongQs.length ? `<button class="btn btn-primary" id="qzRetryWrong">Повторить ошибочные (${wrongQs.length})</button>` : ''}
+            <button class="btn" id="qzDashboard">Открыть карту знаний</button>
+          </div>
+        </div>
+      `;
+      $('#qzBackHub').onclick = () => { ui.quizSession = null; render(); };
+      $('#qzDashboard').onclick = () => { ui.quizSession = null; navigate('dashboard'); };
+      if ($('#qzRetryWrong')) $('#qzRetryWrong').onclick = () => startQuizSession('Разбор ошибок сессии', wrongQs);
+      $$('[data-goto-topic]', root).forEach(b => {
+        b.onclick = () => { ui.quizSession = null; openTheoryTopic(Number(b.dataset.gotoTopic)); };
+      });
+      return;
+    }
+
+    const q = s.questions[s.index];
+    const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
+    const progressPct = Math.round(((s.index) / s.questions.length) * 100);
+    const isOk = s.answered && s.results[s.results.length - 1].ok;
+
+    root.innerHTML = `
+      <div class="card quiz-question-card">
+        <div class="row-wrap" style="justify-content:space-between; margin-bottom:10px">
+          <div class="row-wrap">
+            <span class="chip blue">Вопрос ${s.index + 1} / ${s.questions.length}</span>
+            <span class="chip">Билет Q${q.topicId}</span>
+            <span class="chip">${esc(q.source)}</span>
+            ${q.multi ? '<span class="chip purple">Несколько ответов</span>' : ''}
+          </div>
+          <button class="btn btn-sm btn-ghost" id="qzQuit">Завершить</button>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${progressPct}%"></div></div>
+        <div class="quiz-prompt">${esc(q.prompt)}</div>
+        <div class="quiz-options">
+          ${q.options.map((opt, i) => {
+            let cls = '';
+            if (s.answered) {
+              const sel = s.selected.includes(i);
+              const cor = q.answer.includes(i);
+              if (sel && cor) cls = 'correct';
+              else if (sel && !cor) cls = 'wrong';
+              else if (!sel && cor) cls = 'missed';
+            } else if (s.selected.includes(i)) {
+              cls = 'selected';
+            }
+            return `
+              <button class="option-btn ${cls}" data-opt="${i}" ${s.answered ? 'disabled' : ''}>
+                <span class="opt-key">${letters[i]}</span>
+                <span>${esc(opt)}</span>
+              </button>
+            `;
+          }).join('')}
+        </div>
+
+        ${s.answered ? `
+          <div class="explanation-box ${isOk ? 'correct' : 'wrong'}">
+            <strong>${isOk ? '✓ Верно!' : '✗ Не совсем верно'}</strong>
+            <div>${esc(q.explanation)}</div>
+          </div>
+          <div class="row-wrap mt-16" style="justify-content:space-between">
+            <button class="btn btn-sm" id="qzOpenTopic">Открыть конспект Q${q.topicId}</button>
+            <button class="btn btn-primary" id="qzNext">${s.index + 1 < s.questions.length ? 'Следующий вопрос →' : 'Показать итоги'}</button>
+          </div>
+        ` : (q.multi ? `
+          <div class="row-wrap mt-16" style="justify-content:flex-end">
+            <button class="btn btn-primary" id="qzCheckMulti" ${s.selected.length ? '' : 'disabled'}>Проверить выбранные (${s.selected.length})</button>
+          </div>
+        ` : '')}
+      </div>
+    `;
+
+    $('#qzQuit').onclick = () => { ui.quizSession = null; render(); };
+    if ($('#qzOpenTopic')) $('#qzOpenTopic').onclick = () => openTheoryTopic(q.topicId);
+    if ($('#qzNext')) $('#qzNext').onclick = () => {
+      s.index++;
+      s.selected = [];
+      s.answered = false;
+      render();
+    };
+    if ($('#qzCheckMulti')) $('#qzCheckMulti').onclick = () => gradeCurrentQuizQuestion();
+
+    $$('[data-opt]', root).forEach(btn => {
+      btn.onclick = () => {
+        if (s.answered) return;
+        const idx = Number(btn.dataset.opt);
+        if (q.multi) {
+          if (s.selected.includes(idx)) s.selected = s.selected.filter(x => x !== idx);
+          else s.selected.push(idx);
+          render();
+        } else {
+          s.selected = [idx];
+          gradeCurrentQuizQuestion();
+        }
+      };
+    });
+  }
+
+  function gradeCurrentQuizQuestion() {
+    const s = ui.quizSession;
+    const q = s.questions[s.index];
+    const sel = s.selected.slice().sort((a, b) => a - b);
+    const ans = q.answer.slice().sort((a, b) => a - b);
+    const ok = sel.length === ans.length && sel.every((v, i) => v === ans[i]);
+    s.answered = true;
+    s.results.push({ q, ok });
+    Store.recordQuizAnswer(q, ok);
+    render();
+  }
+
+  // =========================================================
+  // 3. THEORY TICKETS (22)
+  // =========================================================
+  function openTheoryTopic(topicId) {
+    ui.theoryModule = 'all';
+    ui.theoryStatus = 'all';
+    ui.theorySearch = '';
+    ui.theoryExpanded.add(topicId);
+    ui.theoryRevealed.add(topicId);
+    navigate('theory');
+    setTimeout(() => {
+      const el = document.getElementById(`ticket-${topicId}`);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  }
+
+  function renderTheory(root) {
+    const state = Store.get();
+    const q = ui.theorySearch.trim().toLowerCase();
+    const filtered = THEORY_DATA.filter(t => {
+      if (ui.theoryModule !== 'all' && String(t.module) !== ui.theoryModule) return false;
+      const st = Store.getTopicScore(t.id).status;
+      if (ui.theoryStatus !== 'all' && st !== ui.theoryStatus) return false;
+      if (q) {
+        const hay = `${t.id} ${t.title} ${t.tags.join(' ')} ${t.summary} ${t.source}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div class="tabs">
+              <button class="tab-btn ${ui.theoryModule === 'all' ? 'active' : ''}" data-mod="all">Все (22)</button>
+              <button class="tab-btn ${ui.theoryModule === '1' ? 'active' : ''}" data-mod="1">Модуль 1</button>
+              <button class="tab-btn ${ui.theoryModule === '2' ? 'active' : ''}" data-mod="2">Модуль 2</button>
+              <button class="tab-btn ${ui.theoryModule === '3' ? 'active' : ''}" data-mod="3">Модуль 3</button>
+            </div>
+            <label class="row-wrap text-sm" style="cursor:pointer; user-select:none">
+              <input type="checkbox" id="oralToggle" ${ui.theoryOralMode ? 'checked' : ''} />
+              <span><b>Режим устного экзамена</b> (скрывать ответ до нажатия)</span>
+            </label>
+          </div>
+          <div class="row-wrap mt-12">
+            <input type="search" class="input" id="theorySearch" placeholder="Поиск по вопросу, протоколу, термину (например, STP, VLAN, NAT, OSPF)..." value="${esc(ui.theorySearch)}" style="flex:1; min-width:220px" />
+            <select class="select" id="theoryStatus" style="width:190px">
+              <option value="all" ${ui.theoryStatus === 'all' ? 'selected' : ''}>Любой статус</option>
+              <option value="none" ${ui.theoryStatus === 'none' ? 'selected' : ''}>Не начато</option>
+              <option value="weak" ${ui.theoryStatus === 'weak' ? 'selected' : ''}>Слабо (&lt;45%)</option>
+              <option value="mid" ${ui.theoryStatus === 'mid' ? 'selected' : ''}>Средне (45–74%)</option>
+              <option value="good" ${ui.theoryStatus === 'good' ? 'selected' : ''}>Уверенно (≥75%)</option>
+            </select>
+            <button class="btn btn-sm" id="expandAllBtn">Раскрыть все</button>
+            <button class="btn btn-sm" id="collapseAllBtn">Свернуть</button>
+          </div>
+        </div>
+
+        <div class="stack-12">
+          ${filtered.length ? filtered.map(t => {
+            const s = Store.getTopicScore(t.id);
+            const expanded = ui.theoryExpanded.has(t.id);
+            const revealed = !ui.theoryOralMode || ui.theoryRevealed.has(t.id);
+            const noteVal = state.notes[t.id] || '';
+            const statusChip = s.status === 'good' ? '<span class="chip green">Уверенно</span>'
+              : s.status === 'mid' ? '<span class="chip amber">Плаваю</span>'
+              : s.status === 'weak' ? '<span class="chip red">Слабо</span>' : '';
+            const isExtra = t.source.includes('нет в 15 PDF') || t.source.includes('Дополнение к курсу');
+
+            return `
+              <article class="ticket-card ${expanded ? 'expanded' : ''}" id="ticket-${t.id}">
+                <button class="ticket-head" type="button" data-toggle-ticket="${t.id}">
+                  <span class="ticket-id ${s.status}">${t.id}</span>
+                  <div class="ticket-title-wrap">
+                    <strong>${esc(t.title)}</strong>
+                    <div class="ticket-meta">
+                      <span class="chip ${isExtra ? 'purple' : ''}">${esc(t.source)}</span>
+                      ${statusChip}
+                      ${s.openPct !== null ? `<span class="chip blue">Суть: ${s.openPct}%</span>` : ''}
+                      ${s.attempts > 0 ? `<span class="chip">Разминка: ${s.correct}/${s.attempts}</span>` : ''}
+                    </div>
+                  </div>
+                  <svg class="ticket-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                ${expanded ? `
+                  <div class="ticket-body">
+                    ${ui.theoryOralMode ? `
+                      <div class="oral-box">
+                        <div class="exam-q-head">
+                          <span class="text-sm text-muted"><b>Напишите полноценный ответ своими словами</b> (главное — правильно передать суть):</span>
+                          <span class="word-counter" data-wc="${t.id}">Слов: ${countWords(noteVal)}</span>
+                        </div>
+                        <textarea class="textarea answer-textarea-lg" data-note="${t.id}" placeholder="Опишите главную суть своими словами или нажмите «Надиктовать»...">${esc(noteVal)}</textarea>
+                        ${voiceInterimHtml(`theory-${t.id}`)}
+                        <div class="row-wrap mt-8" style="justify-content:space-between">
+                          <div class="row-wrap">
+                            ${micBtnHtml(`theory-${t.id}`)}
+                            <button class="btn btn-sm btn-primary" data-check-essence="${t.id}">Проверить суть ответа</button>
+                            <button class="btn btn-sm" data-reveal="${t.id}">
+                              ${revealed ? 'Скрыть эталон' : 'Показать эталонный ответ'}
+                            </button>
+                          </div>
+                          <button class="btn btn-sm btn-ghost" data-quiz-topic="${t.id}">Разминка (4 вопр.)</button>
+                        </div>
+                        ${ui.theoryEssence[t.id] ? renderEssencePanelHtml(ui.theoryEssence[t.id]) : ''}
+                      </div>
+                    ` : ''}
+
+                    ${revealed ? `
+                      <div class="answer-content">
+                        <div class="answer-summary"><b>Короткий ответ:</b> ${esc(t.summary)}</div>
+                        ${t.sections.map(sec => `
+                          <div class="answer-section">
+                            <h4>${esc(sec.heading)}</h4>
+                            <ul>${sec.items.map(it => `<li>${esc(it)}</li>`).join('')}</ul>
+                          </div>
+                        `).join('')}
+                        ${t.table ? `
+                          <div class="table-wrap">
+                            <table class="data-table">
+                              <thead><tr>${t.table.headers.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead>
+                              <tbody>${t.table.rows.map(row => `<tr>${row.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody>
+                            </table>
+                          </div>
+                        ` : ''}
+                        ${t.cli ? `
+                          <div>
+                            <div class="row-wrap mb-8" style="justify-content:space-between">
+                              <span class="text-sm text-soft"><b>Команды Cisco IOS / пример настройки</b></span>
+                              <button class="btn btn-sm" data-copy-cli="${t.id}">Копировать</button>
+                            </div>
+                            <pre class="cli-block">${highlightCli(t.cli)}</pre>
+                          </div>
+                        ` : ''}
+                        ${t.traps ? `<div class="trap-box"><strong>⚠ На что обратить внимание / ловушка на экзамене</strong>${esc(t.traps)}</div>` : ''}
+                      </div>
+                    ` : ''}
+
+                    <div class="rating-bar">
+                      <span class="text-sm text-soft">Как вы знаете этот билет?</span>
+                      <button class="rate-btn weak ${s.rating === 'weak' ? 'active' : ''}" data-rate="${t.id}" data-val="weak">🔴 Не знаю</button>
+                      <button class="rate-btn mid ${s.rating === 'mid' ? 'active' : ''}" data-rate="${t.id}" data-val="mid">🟡 Плаваю</button>
+                      <button class="rate-btn good ${s.rating === 'good' ? 'active' : ''}" data-rate="${t.id}" data-val="good">🟢 Уверенно</button>
+                      ${!ui.theoryOralMode ? `<button class="btn btn-sm" style="margin-left:auto" data-quiz-topic="${t.id}">4 вопроса по Q${t.id}</button>` : ''}
+                    </div>
+                  </div>
+                ` : ''}
+              </article>
+            `;
+          }).join('') : '<div class="card empty-state">Ничего не найдено. Попробуйте сбросить фильтр или запрос.</div>'}
+        </div>
+      </div>
+    `;
+
+    $$('[data-mod]', root).forEach(b => b.onclick = () => { ui.theoryModule = b.dataset.mod; render(); });
+    $('#oralToggle').onchange = e => { ui.theoryOralMode = e.target.checked; render(); };
+    $('#theoryStatus').onchange = e => { ui.theoryStatus = e.target.value; render(); };
+    $('#theorySearch').oninput = e => {
+      ui.theorySearch = e.target.value;
+      const pos = e.target.selectionStart;
+      render();
+      const inp = $('#theorySearch');
+      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+    };
+    $('#expandAllBtn').onclick = () => { filtered.forEach(t => { ui.theoryExpanded.add(t.id); ui.theoryRevealed.add(t.id); }); render(); };
+    $('#collapseAllBtn').onclick = () => { ui.theoryExpanded.clear(); render(); };
+
+    $$('[data-toggle-ticket]', root).forEach(b => b.onclick = () => {
+      const id = Number(b.dataset.toggleTicket);
+      if (ui.theoryExpanded.has(id)) {
+        if (window.VoiceDictation && VoiceDictation.getActiveKey() === `theory-${id}`) VoiceDictation.stop();
+        ui.theoryExpanded.delete(id);
+      } else {
+        ui.theoryExpanded.add(id);
+      }
+      render();
+    });
+    $$('[data-reveal]', root).forEach(b => b.onclick = () => {
+      const id = Number(b.dataset.reveal);
+      if (ui.theoryRevealed.has(id)) ui.theoryRevealed.delete(id);
+      else ui.theoryRevealed.add(id);
+      render();
+    });
+    $$('[data-rate]', root).forEach(b => b.onclick = () => {
+      Store.setSelfRating(Number(b.dataset.rate), b.dataset.val);
+      render();
+    });
+    $$('[data-note]', root).forEach(ta => ta.oninput = () => {
+      const tid = Number(ta.dataset.note);
+      Store.setNote(tid, ta.value);
+      const wc = $(`[data-wc="${tid}"]`, root);
+      if (wc) wc.textContent = `Слов: ${countWords(ta.value)}`;
+    });
+    bindMicButtons(root, (key, spoken) => {
+      const tid = Number(key.replace('theory-', ''));
+      const ta = $(`[data-note="${tid}"]`, root);
+      const next = VoiceDictation.appendSpoken(Store.get().notes[tid] || '', spoken);
+      Store.setNote(tid, next);
+      if (ta) {
+        ta.value = next;
+        ta.scrollTop = ta.scrollHeight;
+      }
+      const wc = $(`[data-wc="${tid}"]`, root);
+      if (wc) wc.textContent = `Слов: ${countWords(next)}`;
+    });
+    $$('[data-check-essence]', root).forEach(b => b.onclick = () => {
+      const tid = Number(b.dataset.checkEssence);
+      const text = Store.get().notes[tid] || '';
+      const grade = AnswerGrader.gradeOpenAnswer(tid, text);
+      ui.theoryEssence[tid] = grade;
+      if (text.trim()) {
+        Store.recordOpenAnswer(tid, grade.pct);
+        toast(`Суть раскрыта на ${grade.pct}% (${grade.points}/2)`);
+      }
+      render();
+    });
+    $$('[data-quiz-topic]', root).forEach(b => b.onclick = () => {
+      const tid = Number(b.dataset.quizTopic);
+      startQuizSession(`Проверка билета Q${tid}`, QUIZ_DATA.filter(q => q.topicId === tid));
+    });
+    $$('[data-copy-cli]', root).forEach(b => b.onclick = () => {
+      const t = THEORY_DATA.find(x => x.id === Number(b.dataset.copyCli));
+      if (t && t.cli && navigator.clipboard) {
+        navigator.clipboard.writeText(t.cli).then(() => toast('Команды скопированы'));
+      }
+    });
+  }
+
+  // =========================================================
+  // 4. PRACTICAL: SUBNETTING & VLSM
+  // =========================================================
+  function resetPracticeFormState() {
+    ui.classfulState = { cls: '', impossible: false, mask: '', sBits: '', hBits: '', result: null, showHint: false, showSolution: false };
+    ui.vlsmState = { rows: [{},{},{}], result: null, showHint: false, showSolution: false };
+  }
+
+  function getActiveProblem() {
+    if (ui.randomProblem) return ui.randomProblem;
+    return PRACTICAL_DATA.problems.find(p => p.id === ui.practiceId) || PRACTICAL_DATA.problems[0];
+  }
+
+  function renderBitsBarHtml(cls, maskStr) {
+    const def = cls === 'A' ? 8 : cls === 'B' ? 16 : cls === 'C' ? 24 : 0;
+    const pfx = SubnetEngine.maskStrToPrefix(maskStr);
+    const cells = [];
+    for (let i = 0; i < 32; i++) {
+      let c = 'unknown';
+      let label = '?';
+      if (def > 0) {
+        if (i < def) { c = 'net'; label = 'N'; }
+        else if (pfx !== null && pfx >= def) {
+          if (i < pfx) { c = 'sub'; label = 'S'; }
+          else { c = 'host'; label = 'H'; }
+        } else {
+          c = 'host'; label = 'H';
+        }
+      }
+      const octEnd = (i === 7 || i === 15 || i === 23) ? ' oct-end' : '';
+      cells.push(`<div class="bit-cell ${c}${octEnd}">${label}</div>`);
+    }
+    return `
+      <div class="bits-bar">${cells.join('')}</div>
+      <div class="bits-legend">
+        <span><span class="bits-swatch" style="background:#2563eb"></span>Сеть класса (N${def ? ' = ' + def : ''})</span>
+        <span><span class="bits-swatch" style="background:#f59e0b"></span>Подсети (S${def && pfx !== null && pfx >= def ? ' = ' + (pfx - def) : ''})</span>
+        <span><span class="bits-swatch" style="background:#10b981"></span>Хосты (H${def ? ' = ' + (pfx !== null && pfx >= def ? 32 - pfx : 32 - def) : ''})</span>
+      </div>
+    `;
+  }
+
+  function renderVlsmBarHtml(problem, rows) {
+    const blocks = SubnetEngine.computePreviewBlocks(problem, rows);
+    const used = blocks.reduce((acc, b) => acc + b.size, 0);
+    return `
+      <div class="vlsm-bar-wrap">
+        <div class="row-wrap mb-8" style="justify-content:space-between">
+          <span class="text-sm"><b>Визуальная шкала /24 (${esc(problem.parentIp)} — 256 адресов)</b></span>
+          <span class="text-sm mono text-soft">Занято: ${used} / 256 · Свободно: ${Math.max(0, 256 - used)}</span>
+        </div>
+        <div class="vlsm-bar">
+          ${blocks.map(b => `
+            <div class="vlsm-seg ${b.overlap ? 'overlap' : 'c' + b.idx}" style="left:${b.pctLeft}%;width:${b.pctWidth}%" title="${esc(b.label)}: .${b.start}–.${b.end} (/${b.prefix}, ${b.size} адр.)">
+              ${b.pctWidth >= 11 ? `${esc(b.label)} /${b.prefix}` : (b.pctWidth >= 5 ? esc(b.label) : '')}
+            </div>
+          `).join('')}
+        </div>
+        <div class="vlsm-ruler"><span>.0</span><span>.64</span><span>.128</span><span>.192</span><span>.255</span></div>
+      </div>
+    `;
+  }
+
+  function renderPractice(root) {
+    const state = Store.get();
+    const prob = getActiveProblem();
+
+    const tabsHtml = PRACTICAL_DATA.problems.map(p => {
+      const active = !ui.randomProblem && ui.practiceId === p.id;
+      const solved = state.practicalSolved[p.id] && state.practicalSolved[p.id].solved;
+      return `<button class="tab-btn ${active ? 'active' : ''} ${solved ? 'solved' : ''}" data-prob="${p.id}">П${p.num} · ${p.type === 'classful' ? 'Класс' : 'VLSM'}</button>`;
+    }).join('');
+
+    let bodyHtml = '';
+    if (prob.type === 'classful') {
+      const cs = ui.classfulState;
+      const analysis = SubnetEngine.analyzeClassful(prob.network, prob.reqSubnets, prob.reqHosts);
+      bodyHtml = `
+        <div class="stack-16">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div>
+              <span class="chip blue">${prob.isRandom ? 'Случайная тренировка' : `Официальная задача №${prob.num}`}</span>
+              <span class="chip">Классовая адресация (N + S + H = 32)</span>
+            </div>
+            <button class="btn btn-sm" id="btnHint">${cs.showHint ? 'Скрыть подсказку' : 'Подсказка'}</button>
+          </div>
+          <div class="result-box info" style="font-size:15.5px"><b>Условие:</b> ${esc(prob.prompt)}</div>
+          ${cs.showHint ? `<div class="trap-box"><strong>Подсказка</strong>${esc(prob.hint)}</div>` : ''}
+
+          <div>
+            <div class="text-sm text-muted mb-8"><b>1. Выберите класс сети ${esc(prob.network)}:</b></div>
+            <div class="tabs">
+              ${['A', 'B', 'C'].map(c => `<button class="tab-btn ${cs.cls === c ? 'active' : ''}" data-cls="${c}">Класс ${c} (/${c === 'A' ? 8 : c === 'B' ? 16 : 24})</button>`).join('')}
+            </div>
+          </div>
+
+          <label class="row-wrap" style="cursor:pointer; padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2)">
+            <input type="checkbox" id="chkImpossible" ${cs.impossible ? 'checked' : ''} />
+            <span><b>В рамках классовой адресации решить невозможно</b> (не хватает бит в хостовой части)</span>
+          </label>
+
+          <div class="grid-3" style="${cs.impossible ? 'opacity:0.45; pointer-events:none' : ''}">
+            <div class="field">
+              <label for="inpMask">Итоговая маска или префикс</label>
+              <input id="inpMask" class="input mono" placeholder="255.255.255.0 или /24" value="${esc(cs.mask)}" />
+            </div>
+            <div class="field">
+              <label for="inpS">Заимствовано бит S (необяз.)</label>
+              <input id="inpS" type="number" min="0" max="24" class="input mono" placeholder="напр. 8" value="${esc(cs.sBits)}" />
+            </div>
+            <div class="field">
+              <label for="inpH">Осталось бит хостов H (необяз.)</label>
+              <input id="inpH" type="number" min="0" max="24" class="input mono" placeholder="напр. 8" value="${esc(cs.hBits)}" />
+            </div>
+          </div>
+
+          <div id="bitsLive">${renderBitsBarHtml(cs.cls, cs.mask)}</div>
+
+          <div class="row-wrap">
+            <button class="btn btn-primary" id="btnCheckClassful">Проверить решение</button>
+            <button class="btn" id="btnToggleSolution">${cs.showSolution ? 'Скрыть разбор' : 'Пошаговое решение'}</button>
+            ${prob.isRandom ? `<button class="btn" id="btnNewRandC">Другая задача</button>` : ''}
+          </div>
+
+          ${cs.result ? `
+            <div class="result-box ${cs.result.ok ? 'ok' : 'err'}">
+              <strong>${cs.result.ok ? '✓ Верно! Задача решена правильно.' : '✗ Есть ошибки — проверьте:'}</strong>
+              ${cs.result.details.length ? `<ul>${cs.result.details.map(d => `<li>${esc(d)}</li>`).join('')}</ul>` : ''}
+              ${cs.result.errors.length ? `<ul>${cs.result.errors.map(e => `<li>${esc(e)}</li>`).join('')}</ul>` : ''}
+            </div>
+          ` : ''}
+
+          ${cs.showSolution ? `
+            <div class="result-box warn">
+              <strong>Пошаговое решение для ${esc(prob.network)} (${prob.reqSubnets} подсетей, ${prob.reqHosts} хостов):</strong>
+              <ul>
+                <li>1. Первый октет <b>${prob.network.split('.')[0]}</b> → <b>Класс ${analysis.cls}</b>, маска по умолчанию <code>/${analysis.defaultPrefix}</code> (<code>${analysis.defaultMask}</code>), <code>N = ${analysis.defaultPrefix}</code>, свободно <b>${analysis.availableBits} бит</b>.</li>
+                <li>2. Для ${prob.reqSubnets} подсетей нужно <code>2^S ≥ ${prob.reqSubnets}</code> → минимум <code>S = ${analysis.minS}</code> (<code>2^${analysis.minS} = ${Math.pow(2, analysis.minS)}</code>).</li>
+                <li>3. Для ${prob.reqHosts} хостов нужно <code>2^H − 2 ≥ ${prob.reqHosts}</code> → минимум <code>H = ${analysis.minH}</code> (<code>2^${analysis.minH} − 2 = ${Math.pow(2, analysis.minH) - 2}</code>).</li>
+                <li>4. Сумма минимальных бит: <code>${analysis.minS} + ${analysis.minH} = ${analysis.minS + analysis.minH}</code> ${analysis.possible ? `≤ ${analysis.availableBits} → <b>решение есть!</b>` : `> ${analysis.availableBits} → <b>В КЛАССОВОЙ АДРЕСАЦИИ НЕВОЗМОЖНО!</b>`}</li>
+                ${analysis.possible ? `<li>5. Подходящие маски (${analysis.validPrefixes.length}): ${analysis.validPrefixes.map(v => `<code>/${v.prefix}</code> (${v.mask}: ${v.subnets} подсетей, ${v.hosts} хостов)`).join('; ')}.</li>` : ''}
+                ${!analysis.possible && analysis.isPrivate192 ? `<li><b>Ловушка RFC 1918:</b> Не путайте! Как <i>частный бесклассовый</i> диапазон <code>192.168.0.0/16</code> (255.255.0.0) адрес вмещает 16 бит и решается маской <code>/24</code>, но строго в <i>классовой</i> адресации 192.168.0.0 — это класс C (<code>/24</code>), и отбирать биты у <code>N</code> запрещено!</li>` : ''}
+              </ul>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    } else {
+      // VLSM
+      const vs = ui.vlsmState;
+      const canon = SubnetEngine.solveVlsmCanonical(prob.parentIp, prob.parentPrefix, prob.subnets);
+      bodyHtml = `
+        <div class="stack-16">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div>
+              <span class="chip blue">${prob.isRandom ? 'Случайная тренировка' : `Официальная задача №${prob.num}`}</span>
+              <span class="chip">Бесклассовая адресация (VLSM)</span>
+            </div>
+            <button class="btn btn-sm" id="btnHint">${vs.showHint ? 'Скрыть подсказку' : 'Подсказка'}</button>
+          </div>
+          <div class="result-box info">
+            <b>Условие:</b> ${esc(prob.prompt)}
+            <div class="mt-8 row-wrap">${prob.subnets.map(s => `<span class="chip">${esc(s.name)}</span>`).join('')}</div>
+          </div>
+          <div class="text-sm text-soft">Правило лекции 1.5: слово «адресов» в условии трактуется как <b>доступных хостов</b> (+2 на адрес сети и broadcast). Проверяется <b>любая</b> корректная непересекающаяся расстановка блоков внутри <code>${esc(prob.parentIp)}/24</code>!</div>
+          ${vs.showHint ? `<div class="trap-box"><strong>Подсказка</strong>Начинайте распределение с <b>САМОЙ БОЛЬШОЙ</b> подсети! Для каждой выберите степень двойки <code>2^H − 2 ≥ нужно</code> (например, 110 → 128 (/25), 55–62 → 64 (/26), 20–25 → 32 (/27), 13 → 16 (/28), 5 → 8 (/29)).</div>` : ''}
+
+          <div id="vlsmBarLive">${renderVlsmBarHtml(prob, vs.rows)}</div>
+
+          <div class="table-wrap">
+            <table class="data-table vlsm-table">
+              <thead>
+                <tr>
+                  <th>Подсеть</th>
+                  <th>Адрес сети</th>
+                  <th>Префикс или маска</th>
+                  <th>Первый хост</th>
+                  <th>Последний хост</th>
+                  <th>Broadcast</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${prob.subnets.map((sub, i) => {
+                  const row = vs.rows[i] || {};
+                  const fs = vs.result ? vs.result.rowResults[i].fieldStatus : {};
+                  return `
+                    <tr>
+                      <td><b>${esc(sub.name)}</b></td>
+                      <td><input class="input ${fs.net || ''}" data-vr="${i}" data-vf="net" placeholder="${esc(prob.parentIp)}" value="${esc(row.net || '')}" /></td>
+                      <td><input class="input pfx ${fs.mask || ''}" data-vr="${i}" data-vf="mask" placeholder="/25 или 255..." value="${esc(row.mask || '')}" /></td>
+                      <td><input class="input ${fs.first || ''}" data-vr="${i}" data-vf="first" placeholder="Первый IP" value="${esc(row.first || '')}" /></td>
+                      <td><input class="input ${fs.last || ''}" data-vr="${i}" data-vf="last" placeholder="Последний IP" value="${esc(row.last || '')}" /></td>
+                      <td><input class="input ${fs.broadcast || ''}" data-vr="${i}" data-vf="broadcast" placeholder="Broadcast" value="${esc(row.broadcast || '')}" /></td>
+                    </tr>
+                  `;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+
+          <div class="row-wrap">
+            <button class="btn btn-primary" id="btnCheckVlsm">Проверить решение</button>
+            <button class="btn" id="btnToggleSolution">${vs.showSolution ? 'Скрыть решение' : 'Пошаговое решение'}</button>
+            <button class="btn btn-ghost" id="btnClearVlsm">Очистить поля</button>
+            ${prob.isRandom ? `<button class="btn" id="btnNewRandV">Другая задача</button>` : ''}
+          </div>
+
+          ${vs.result ? `
+            <div class="result-box ${vs.result.ok ? 'ok' : 'err'}">
+              <strong>${vs.result.ok ? '✓ Отлично! Все 3 подсети рассчитаны верно и без перекрытий.' : '✗ Проверьте подсвеченные поля:'}</strong>
+              ${vs.result.globalErrors.length ? `<ul>${vs.result.globalErrors.map(e => `<li>${esc(e)}</li>`).join('')}</ul>` : ''}
+              ${vs.result.rowResults.filter(r => r.msgs.length).map(r => `
+                <div class="mt-8"><b>Подсеть ${esc(r.label)} (${r.needed} адр.):</b><ul>${r.msgs.map(m => `<li>${esc(m)}</li>`).join('')}</ul></div>
+              `).join('')}
+            </div>
+          ` : ''}
+
+          ${vs.showSolution ? `
+            <div class="result-box warn">
+              <strong>Каноническое решение (сортировка от большей к меньшей):</strong>
+              <div class="table-wrap mt-8">
+                <table class="data-table">
+                  <thead><tr><th>Подсеть</th><th>Блок (2^H)</th><th>Сеть / префикс</th><th>Маска</th><th>Диапазон хостов</th><th>Broadcast</th></tr></thead>
+                  <tbody>
+                    ${canon.allocated.map(a => `
+                      <tr>
+                        <td><b>${esc(a.name)}</b></td>
+                        <td class="mono">${a.size} (${a.usableHosts} хостов)</td>
+                        <td class="mono">${a.net}/${a.prefix}</td>
+                        <td class="mono">${a.mask}</td>
+                        <td class="mono">${a.firstHost} – ${a.lastHost}</td>
+                        <td class="mono">${a.broadcast}</td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+              <div class="text-sm mt-8">
+                Использовано адресов: <b>${canon.totalUsed} / 256</b>.
+                ${canon.freeCount > 0 ? `Свободный остаток: <b>${canon.freeCount}</b> адр. (<code>${canon.freeRange}</code>).` : '<b>Сеть заполнена полностью (100%)!</b>'}
+              </div>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div class="tabs">${tabsHtml}</div>
+            <div class="row-wrap">
+              <button class="btn btn-sm" id="genRandClassful">🎲 Случ. классовая</button>
+              <button class="btn btn-sm" id="genRandVlsm">🎲 Случ. VLSM</button>
+            </div>
+          </div>
+        </div>
+        <div class="card">${bodyHtml}</div>
+      </div>
+    `;
+
+    $$('[data-prob]', root).forEach(b => b.onclick = () => {
+      ui.practiceId = b.dataset.prob;
+      ui.randomProblem = null;
+      resetPracticeFormState();
+      render();
+    });
+    $('#genRandClassful').onclick = () => { ui.randomProblem = SubnetEngine.generateRandomClassful(); resetPracticeFormState(); render(); };
+    $('#genRandVlsm').onclick = () => { ui.randomProblem = SubnetEngine.generateRandomVlsm(); resetPracticeFormState(); render(); };
+
+    if (prob.type === 'classful') {
+      const cs = ui.classfulState;
+      $('#btnHint').onclick = () => { cs.showHint = !cs.showHint; render(); };
+      $('#btnToggleSolution').onclick = () => { cs.showSolution = !cs.showSolution; render(); };
+      if ($('#btnNewRandC')) $('#btnNewRandC').onclick = () => { ui.randomProblem = SubnetEngine.generateRandomClassful(); resetPracticeFormState(); render(); };
+      $$('[data-cls]', root).forEach(b => b.onclick = () => { cs.cls = b.dataset.cls; render(); });
+      $('#chkImpossible').onchange = e => { cs.impossible = e.target.checked; render(); };
+      $('#inpMask').oninput = e => { cs.mask = e.target.value; $('#bitsLive').innerHTML = renderBitsBarHtml(cs.cls, cs.mask); };
+      $('#inpS').oninput = e => { cs.sBits = e.target.value; };
+      $('#inpH').oninput = e => { cs.hBits = e.target.value; };
+      $('#btnCheckClassful').onclick = () => {
+        cs.result = SubnetEngine.checkClassfulAnswer(prob, cs);
+        if (!prob.isRandom) Store.markPracticalSolved(prob.id, cs.result.ok);
+        else if (cs.result.ok) Store.incRandomPractical();
+        if (cs.result.ok) toast('Верно! Отличное решение');
+        render();
+      };
+    } else {
+      const vs = ui.vlsmState;
+      $('#btnHint').onclick = () => { vs.showHint = !vs.showHint; render(); };
+      $('#btnToggleSolution').onclick = () => { vs.showSolution = !vs.showSolution; render(); };
+      $('#btnClearVlsm').onclick = () => { vs.rows = [{},{},{}]; vs.result = null; render(); };
+      if ($('#btnNewRandV')) $('#btnNewRandV').onclick = () => { ui.randomProblem = SubnetEngine.generateRandomVlsm(); resetPracticeFormState(); render(); };
+      $$('[data-vr]', root).forEach(inp => inp.oninput = () => {
+        const i = Number(inp.dataset.vr);
+        const f = inp.dataset.vf;
+        if (!vs.rows[i]) vs.rows[i] = {};
+        vs.rows[i][f] = inp.value;
+        $('#vlsmBarLive').innerHTML = renderVlsmBarHtml(prob, vs.rows);
+      });
+      $('#btnCheckVlsm').onclick = () => {
+        vs.result = SubnetEngine.checkVlsmAnswer(prob, vs.rows);
+        if (!prob.isRandom) Store.markPracticalSolved(prob.id, vs.result.ok);
+        else if (vs.result.ok) Store.incRandomPractical();
+        if (vs.result.ok) toast('Все 3 подсети рассчитаны верно!');
+        render();
+      };
+    }
+  }
+
+  // =========================================================
+  // 5. CLI TRAINER
+  // =========================================================
+  function initCliLab(labId) {
+    ui.cliLabId = labId;
+    const lab = CLI_LABS.find(l => l.id === labId) || CLI_LABS[0];
+    ui.cliStep = 0;
+    ui.cliChips = shuffle(lab.steps.map((s, idx) => ({ idx, cmd: s.cmd, used: false })));
+    ui.cliLog = [{ cls: 'prompt-meta', text: `! Задача: ${lab.goal}` }];
+    ui.cliWrongFlash = null;
+  }
+
+  function normCmd(s) {
+    return String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
+  function renderCli(root) {
+    if (!ui.cliChips.length) initCliLab(ui.cliLabId);
+    const lab = CLI_LABS.find(l => l.id === ui.cliLabId) || CLI_LABS[0];
+    const done = ui.cliStep >= lab.steps.length;
+    const cur = done ? null : lab.steps[ui.cliStep];
+    const state = Store.get();
+
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card">
+          <div class="tabs mb-12">
+            ${CLI_LABS.map(l => {
+              const completed = state.cliCompleted[l.id] && state.cliCompleted[l.id].completed;
+              return `<button class="tab-btn ${l.id === lab.id ? 'active' : ''} ${completed ? 'solved' : ''}" data-lab="${l.id}">Q${l.topicId}</button>`;
+            }).join('')}
+          </div>
+          <div class="row-wrap" style="justify-content:space-between">
+            <div>
+              <h3 class="card-title">${esc(lab.title)}</h3>
+              <p class="card-subtitle">${esc(lab.goal)} <span class="chip">${esc(lab.source)}</span></p>
+            </div>
+            <div class="tabs">
+              <button class="tab-btn ${ui.cliMode === 'build' ? 'active' : ''}" data-cmode="build">Сборка из команд</button>
+              <button class="tab-btn ${ui.cliMode === 'type' ? 'active' : ''}" data-cmode="type">Ручной ввод</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="terminal-shell">
+          <div class="terminal-top">
+            <span class="t-dot r"></span><span class="t-dot y"></span><span class="t-dot g"></span>
+            <span style="margin-left:6px">${esc(lab.id)} — Cisco IOS Simulator (${ui.cliStep}/${lab.steps.length})</span>
+          </div>
+          <div class="terminal-body" id="termBody">
+            ${ui.cliLog.map(l => `<div class="t-line ${l.cls}">${esc(l.text)}</div>`).join('')}
+            ${!done ? `<div class="t-line hint" style="margin-top:8px">▶ Шаг ${ui.cliStep + 1}: ${esc(cur.desc)}</div>` : `<div class="t-line done" style="margin-top:8px">✓ Лабораторная полностью выполнена! Все команды введены в правильном порядке.</div>`}
+          </div>
+          ${ui.cliMode === 'type' && !done ? `
+            <div class="terminal-input-row">
+              <span class="terminal-prompt">${esc(cur.prompt)}</span>
+              <input class="terminal-input" id="cliInput" placeholder="Введите команду Cisco IOS и нажмите Enter..." autocomplete="off" spellcheck="false" />
+            </div>
+          ` : ''}
+        </div>
+
+        ${ui.cliMode === 'build' && !done ? `
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Выберите следующую команду для шага ${ui.cliStep + 1}</h3>
+                <p class="card-subtitle">Промпт: <code>${esc(cur.prompt)}</code> — ${esc(cur.desc)}</p>
+              </div>
+              <button class="btn btn-sm" id="cliHintBtn">Подсказать</button>
+            </div>
+            <div class="cmd-bank">
+              ${ui.cliChips.map(ch => `
+                <button class="cmd-chip ${ch.used ? 'used' : ''} ${ui.cliWrongFlash === ch.idx ? 'wrong-flash' : ''}" data-chip="${ch.idx}" ${ch.used ? 'disabled' : ''}>${esc(ch.cmd)}</button>
+              `).join('')}
+            </div>
+          </div>
+        ` : `
+          <div class="row-wrap">
+            ${!done ? `<button class="btn btn-sm" id="cliHintBtn">Подсказать команду</button>` : ''}
+            <button class="btn btn-sm" id="cliRestartBtn">Начать заново</button>
+            <button class="btn btn-sm" id="cliOpenTheory">Конспект Q${lab.topicId}</button>
+          </div>
+        `}
+        ${ui.cliMode === 'build' && !done ? `
+          <div class="row-wrap">
+            <button class="btn btn-sm" id="cliRestartBtn">Сбросить лабу</button>
+            <button class="btn btn-sm" id="cliOpenTheory">Конспект Q${lab.topicId}</button>
+          </div>
+        ` : ''}
+      </div>
+    `;
+
+    const tb = $('#termBody');
+    if (tb) tb.scrollTop = tb.scrollHeight;
+
+    $$('[data-lab]', root).forEach(b => b.onclick = () => { initCliLab(b.dataset.lab); render(); });
+    $$('[data-cmode]', root).forEach(b => b.onclick = () => { ui.cliMode = b.dataset.cmode; render(); });
+    $('#cliRestartBtn').onclick = () => { initCliLab(lab.id); render(); };
+    $('#cliOpenTheory').onclick = () => openTheoryTopic(lab.topicId);
+    if ($('#cliHintBtn')) $('#cliHintBtn').onclick = () => {
+      if (!cur) return;
+      ui.cliLog.push({ cls: 'hint', text: `! Подсказка: ${cur.cmd}` });
+      render();
+    };
+
+    function acceptStep(typedText) {
+      ui.cliLog.push({ cls: 'done', text: `${cur.prompt} ${typedText}` });
+      const chip = ui.cliChips.find(c => c.idx === ui.cliStep);
+      if (chip) chip.used = true;
+      ui.cliWrongFlash = null;
+      ui.cliStep++;
+      if (ui.cliStep >= lab.steps.length) {
+        Store.markCliCompleted(lab.id, ui.cliMode);
+        toast(`CLI-лаба Q${lab.topicId} пройдена!`);
+      }
+      render();
+    }
+
+    $$('[data-chip]', root).forEach(b => b.onclick = () => {
+      const idx = Number(b.dataset.chip);
+      if (idx === ui.cliStep) acceptStep(lab.steps[idx].cmd);
+      else {
+        ui.cliWrongFlash = idx;
+        ui.cliLog.push({ cls: 'err', text: `% Неверный порядок для шага ${ui.cliStep + 1} («${cur.desc}»). Попробуйте другую команду.` });
+        render();
+      }
+    });
+
+    const inp = $('#cliInput');
+    if (inp) {
+      inp.focus();
+      inp.onkeydown = e => {
+        if (e.key !== 'Enter') return;
+        const val = inp.value;
+        const n = normCmd(val);
+        if (!n) return;
+        const accepted = [cur.cmd, ...(cur.alt || [])].map(normCmd);
+        if (accepted.includes(n)) {
+          acceptStep(val.trim());
+        } else {
+          ui.cliLog.push({ cls: 'err', text: `${cur.prompt} ${val.trim()}  -> % Команда не совпала. Нажмите «Подсказать команду», если нужно.` });
+          render();
+        }
+      };
+    }
+  }
+
+  // =========================================================
+  // 6. FLASHCARDS
+  // =========================================================
+  function rebuildFcList(doShuffle) {
+    const state = Store.get();
+    let list = FLASHCARDS_DATA.filter(c => {
+      if (ui.fcCat !== 'all' && c.cat !== ui.fcCat) return false;
+      if (ui.fcOnlyWeak && state.flashcards[c.id] === 'good') return false;
+      return true;
+    });
+    ui.fcList = doShuffle ? shuffle(list) : list;
+    ui.fcIndex = 0;
+    ui.fcFlipped = false;
+  }
+
+  function renderFlashcards(root) {
+    if (!ui.fcList.length) rebuildFcList(false);
+    const cats = ['all', ...Array.from(new Set(FLASHCARDS_DATA.map(c => c.cat)))];
+    const card = ui.fcList[ui.fcIndex] || null;
+    const state = Store.get();
+    const knownCount = FLASHCARDS_DATA.filter(c => state.flashcards[c.id] === 'good').length;
+
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div class="tabs">
+              ${cats.map(cat => `<button class="tab-btn ${ui.fcCat === cat ? 'active' : ''}" data-cat="${esc(cat)}">${cat === 'all' ? 'Все (' + FLASHCARDS_DATA.length + ')' : esc(cat)}</button>`).join('')}
+            </div>
+            <div class="row-wrap">
+              <label class="row-wrap text-sm" style="cursor:pointer">
+                <input type="checkbox" id="fcWeakChk" ${ui.fcOnlyWeak ? 'checked' : ''} />
+                <span>Скрыть «Знаю»</span>
+              </label>
+              <button class="btn btn-sm" id="fcShuffle">Перемешать</button>
+            </div>
+          </div>
+          <div class="text-sm text-soft mt-8">Выучено карточек: <b>${knownCount} / ${FLASHCARDS_DATA.length}</b> · Клавиши: <code>Space</code> перевернуть, <code>←/→</code> листать, <code>1/2/3</code> оценить.</div>
+        </div>
+
+        ${card ? `
+          <div class="fc-stage">
+            <div class="fc-card ${ui.fcFlipped ? 'flipped' : ''}" id="fcFlip">
+              <div class="fc-face">
+                <div class="row-wrap" style="justify-content:space-between">
+                  <span class="chip blue">${esc(card.cat)}</span>
+                  <span class="mono text-sm text-soft">${ui.fcIndex + 1} / ${ui.fcList.length}</span>
+                </div>
+                <div class="fc-front-text">${esc(card.front)}</div>
+                <div class="fc-foot"><span>Нажмите на карточку или Space</span><span>Вопрос</span></div>
+              </div>
+              <div class="fc-face fc-back">
+                <div class="row-wrap" style="justify-content:space-between">
+                  <span class="chip green">Ответ</span>
+                  <span class="mono text-sm text-soft">${ui.fcIndex + 1} / ${ui.fcList.length}</span>
+                </div>
+                <div class="fc-back-text mono">${esc(card.back)}</div>
+                <div class="fc-foot"><span>Оцените, насколько уверенно вспомнили</span><span>Space — обратно</span></div>
+              </div>
+            </div>
+            <div class="row-wrap mt-16" style="justify-content:center">
+              <button class="btn btn-sm" id="fcPrev">← Назад</button>
+              <button class="rate-btn weak ${state.flashcards[card.id] === 'weak' ? 'active' : ''}" data-fcr="weak">1 · Не помню</button>
+              <button class="rate-btn mid ${state.flashcards[card.id] === 'mid' ? 'active' : ''}" data-fcr="mid">2 · С трудом</button>
+              <button class="rate-btn good ${state.flashcards[card.id] === 'good' ? 'active' : ''}" data-fcr="good">3 · Знаю</button>
+              <button class="btn btn-sm" id="fcNext">Вперёд →</button>
+            </div>
+          </div>
+        ` : '<div class="card empty-state">Все карточки в этой категории уже отмечены как «Знаю»! Снимите галочку «Скрыть Знаю», чтобы повторить.</div>'}
+      </div>
+    `;
+
+    $$('[data-cat]', root).forEach(b => b.onclick = () => { ui.fcCat = b.dataset.cat; rebuildFcList(false); render(); });
+    $('#fcWeakChk').onchange = e => { ui.fcOnlyWeak = e.target.checked; rebuildFcList(false); render(); };
+    $('#fcShuffle').onclick = () => { rebuildFcList(true); render(); toast('Карточки перемешаны'); };
+    if (card) {
+      $('#fcFlip').onclick = () => { ui.fcFlipped = !ui.fcFlipped; $('#fcFlip').classList.toggle('flipped', ui.fcFlipped); };
+      $('#fcPrev').onclick = () => { ui.fcIndex = (ui.fcIndex - 1 + ui.fcList.length) % ui.fcList.length; ui.fcFlipped = false; render(); };
+      $('#fcNext').onclick = () => { ui.fcIndex = (ui.fcIndex + 1) % ui.fcList.length; ui.fcFlipped = false; render(); };
+      $$('[data-fcr]', root).forEach(b => b.onclick = () => {
+        Store.rateFlashcard(card.id, b.dataset.fcr);
+        if (ui.fcIndex + 1 < ui.fcList.length) ui.fcIndex++;
+        ui.fcFlipped = false;
+        render();
+      });
+    }
+  }
+
+  // =========================================================
+  // 7. CHEAT SHEET
+  // =========================================================
+  function renderCheatsheet(root) {
+    const cs = PRACTICAL_DATA.cheatSheet;
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card no-print">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div>
+              <h3 class="card-title">Сводная шпаргалка по всем 22 вопросам</h3>
+              <p class="card-subtitle">Самое важное на одном экране: порты, уровни, маски, AD, формулы, STP, EtherChannel и ACL</p>
+            </div>
+            <button class="btn btn-primary btn-sm" id="printCheatBtn">Распечатать / Сохранить PDF</button>
+          </div>
+        </div>
+
+        <div class="cheat-grid">
+          <div class="card cheat-card">
+            <h3 class="card-title mb-12">Порты TCP / UDP</h3>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Протокол</th><th>Транспорт</th><th>Порт</th></tr></thead><tbody>
+              ${cs.ports.map(r => `<tr><td>${esc(r[0])}</td><td class="mono">${esc(r[1])}</td><td class="mono"><b>${esc(r[2])}</b></td></tr>`).join('')}
+            </tbody></table></div>
+          </div>
+
+          <div class="card cheat-card">
+            <h3 class="card-title mb-12">Маски /24–/32 и Wildcard</h3>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>CIDR</th><th>Маска</th><th>Всего</th><th>Хостов</th><th>Wildcard</th></tr></thead><tbody>
+              ${cs.masks.map(r => `<tr><td class="mono"><b>${r[0]}</b></td><td class="mono">${r[1]}</td><td class="mono">${r[2]}</td><td class="mono">${r[3]}</td><td class="mono">${r[4]}</td></tr>`).join('')}
+            </tbody></table></div>
+            <h4 class="card-title mt-16 mb-8">Степени двойки</h4>
+            <div class="table-wrap"><table class="data-table"><tbody>
+              ${cs.powers.map(r => `<tr>${r.map(c => `<td class="mono">${c}</td>`).join('')}</tr>`).join('')}
+            </tbody></table></div>
+            <div class="result-box info mt-12 text-sm">
+              <b>Формулы (Тема 1.5):</b> <code>N + S + H = 32</code> · Подсети = <code>2^S</code> · Адреса = <code>2^H</code> · Хосты = <code>2^H − 2</code> · Октет VLSM = <code>256 − блок</code>.
+            </div>
+          </div>
+
+          <div class="card cheat-card full">
+            <h3 class="card-title mb-12">Модели OSI ↔ TCP/IP ↔ PDU ↔ Протоколы</h3>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>№</th><th>OSI</th><th>TCP/IP</th><th>PDU</th><th>Примеры / устройства</th></tr></thead><tbody>
+              ${cs.osi.map(r => `<tr><td class="mono"><b>${r[0]}</b></td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td><td>${r[4]}</td></tr>`).join('')}
+            </tbody></table></div>
+          </div>
+
+          <div class="card cheat-card">
+            <h3 class="card-title mb-12">Классы IPv4 и спец. диапазоны</h3>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Блок / класс</th><th>Диапазон / маска</th><th>Примечание</th></tr></thead><tbody>
+              <tr><td><b>Класс A</b></td><td class="mono">0–127 (/8, 255.0.0.0)</td><td>N=8, S+H=24</td></tr>
+              <tr><td><b>Класс B</b></td><td class="mono">128–191 (/16, 255.255.0.0)</td><td>N=16, S+H=16</td></tr>
+              <tr><td><b>Класс C</b></td><td class="mono">192–223 (/24, 255.255.255.0)</td><td>N=24, S+H=8</td></tr>
+              <tr><td><b>Частный A</b></td><td class="mono">10.0.0.0/8</td><td>RFC 1918</td></tr>
+              <tr><td><b>Частный B</b></td><td class="mono">172.16.0.0/12</td><td>172.16–172.31</td></tr>
+              <tr><td><b>Частный C</b></td><td class="mono">192.168.0.0/16</td><td>Не путать с классом C!</td></tr>
+              <tr><td><b>Loopback / APIPA</b></td><td class="mono">127.0.0.0/8 · 169.254.0.0/16</td><td>localhost / нет DHCP</td></tr>
+            </tbody></table></div>
+          </div>
+
+          <div class="card cheat-card">
+            <h3 class="card-title mb-12">Административная дистанция (AD)</h3>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Источник маршрута</th><th>AD</th></tr></thead><tbody>
+              ${cs.ad.map(r => `<tr><td>${esc(r[0])}</td><td class="mono"><b>${esc(r[1])}</b></td></tr>`).join('')}
+            </tbody></table></div>
+          </div>
+
+          <div class="card cheat-card full">
+            <h3 class="card-title mb-12">STP · EtherChannel · ACL</h3>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>Тема</th><th>Ключевые цифры / правила</th></tr></thead><tbody>
+              <tr><td><b>STP Cost</b></td><td>10G=2 · 1G=4 · 100M=19 · 10M=100 · Prio=32768 (шаг 4096)</td></tr>
+              <tr><td><b>STP Timers</b></td><td>Hello=2с · Forward Delay=15с (L→F=30с) · Max Age=20с</td></tr>
+              <tr><td><b>EtherChannel</b></td><td>LACP (active/passive) · PAgP (desirable/auto) · on+on · 2/4/8 портов</td></tr>
+              <tr><td><b>ACL номера</b></td><td>Standard: 1–99, 1300–1999 · Extended: 100–199, 2000–2699</td></tr>
+            </tbody></table></div>
+          </div>
+        </div>
+      </div>
+    `;
+    $('#printCheatBtn').onclick = () => window.print();
+  }
+
+  // =========================================================
+  // 8. EXAM SIMULATOR (2 открытых вопроса + 1 практическая часть)
+  // =========================================================
+  function pickExamPractical(mode) {
+    const official = PRACTICAL_DATA.problems;
+    if (mode === 'official') return official[Math.floor(Math.random() * official.length)];
+    if (mode === 'classful') {
+      const pool = official.filter(p => p.type === 'classful');
+      return Math.random() < 0.65 ? pool[Math.floor(Math.random() * pool.length)] : SubnetEngine.generateRandomClassful();
+    }
+    if (mode === 'vlsm') {
+      const pool = official.filter(p => p.type === 'vlsm');
+      return Math.random() < 0.65 ? pool[Math.floor(Math.random() * pool.length)] : SubnetEngine.generateRandomVlsm();
+    }
+    // 'any'
+    if (Math.random() < 0.65) return official[Math.floor(Math.random() * official.length)];
+    return Math.random() < 0.5 ? SubnetEngine.generateRandomClassful() : SubnetEngine.generateRandomVlsm();
+  }
+
+  function startMockExam(useTimer) {
+    stopExamTimer();
+    const theoryQs = shuffle(THEORY_DATA).slice(0, 2);
+    const practicalProb = pickExamPractical(ui.examPracticeMode);
+
+    ui.exam = {
+      phase: 'running', // 'running' | 'review'
+      useTimer,
+      secsLeft: 30 * 60,
+      theoryQs,
+      theoryNotes: {},
+      theoryGrades: {},    // { [tid]: AnswerGrader result }
+      theoryOverride: {},  // { [tid]: 0 | 1 | 2 } (manual override optional)
+      theoryShowFull: {},  // { [tid]: bool }
+      practicalProb,
+      classfulAns: { cls: '', impossible: false, mask: '', sBits: '', hBits: '' },
+      vlsmRows: [{},{},{}],
+      report: null
+    };
+
+    if (useTimer) {
+      ui.examTimerId = setInterval(() => {
+        if (!ui.exam || ui.exam.phase !== 'running') { stopExamTimer(); return; }
+        ui.exam.secsLeft--;
+        const tEl = $('#examTimerDisplay');
+        if (tEl) {
+          const m = String(Math.floor(Math.max(0, ui.exam.secsLeft) / 60)).padStart(2, '0');
+          const s = String(Math.max(0, ui.exam.secsLeft) % 60).padStart(2, '0');
+          tEl.textContent = `${m}:${s}`;
+          tEl.classList.toggle('urgent', ui.exam.secsLeft <= 180);
+        }
+        if (ui.exam.secsLeft <= 0) {
+          stopExamTimer();
+          finishMockExam();
+        }
+      }, 1000);
+    }
+    render();
+  }
+
+  function finishMockExam() {
+    stopExamTimer();
+    if (window.VoiceDictation) VoiceDictation.stop();
+    const ex = ui.exam;
+
+    ex.theoryQs.forEach(t => {
+      const txt = ex.theoryNotes[t.id] || '';
+      const g = AnswerGrader.gradeOpenAnswer(t.id, txt);
+      ex.theoryGrades[t.id] = g;
+      if (txt.trim()) Store.recordOpenAnswer(t.id, g.pct);
+    });
+
+    const practicalRes = ex.practicalProb.type === 'classful'
+      ? SubnetEngine.checkClassfulAnswer(ex.practicalProb, ex.classfulAns)
+      : SubnetEngine.checkVlsmAnswer(ex.practicalProb, ex.vlsmRows);
+    const practicalScore = practicalRes.ok ? 2 : 0;
+    if (!ex.practicalProb.isRandom) Store.markPracticalSolved(ex.practicalProb.id, practicalRes.ok);
+    else if (practicalRes.ok) Store.incRandomPractical();
+
+    ex.phase = 'review';
+    ex.report = { practicalRes, practicalScore, saved: false };
+    render();
+  }
+
+  function renderExam(root) {
+    if (!ui.exam) {
+      root.innerHTML = `
+        <div class="card" style="max-width:780px; margin:0 auto">
+          <span class="chip purple">Точный формат вашего экзамена</span>
+          <h2 class="mt-12" style="margin-bottom:6px">Экзаменационный билет: 2 вопроса + 1 практика</h2>
+          <p class="text-muted">Никаких тестов с выбором варианта — отвечаете полноценно своими словами, а сайт проверяет, насколько точно передана <b>главная суть</b>, плюс математически проверяет практическую задачу:</p>
+          <ul class="text-muted" style="line-height:1.9">
+            <li><b>Вопрос 1 (до 2 баллов):</b> случайный теоретический вопрос из 22 (полный ответ своими словами + разбор смысловых блоков).</li>
+            <li><b>Вопрос 2 (до 2 баллов):</b> второй теоретический вопрос из 22 (полный ответ своими словами + советы, что дописать).</li>
+            <li><b>Практическая часть (2 балла):</b> 1 задача — классовая адресация или VLSM (полная автоматическая проверка).</li>
+          </ul>
+          <div class="mt-16">
+            <div class="text-sm text-muted mb-8"><b>Какую практическую задачу класть в билет?</b></div>
+            <div class="tabs">
+              <button class="tab-btn ${ui.examPracticeMode === 'any' ? 'active' : ''}" data-epm="any">Любая (П1–П6 + трен.)</button>
+              <button class="tab-btn ${ui.examPracticeMode === 'official' ? 'active' : ''}" data-epm="official">Только из PDF (П1–П6)</button>
+              <button class="tab-btn ${ui.examPracticeMode === 'classful' ? 'active' : ''}" data-epm="classful">Только классовая</button>
+              <button class="tab-btn ${ui.examPracticeMode === 'vlsm' ? 'active' : ''}" data-epm="vlsm">Только VLSM</button>
+            </div>
+          </div>
+          <p class="text-sm text-soft mt-12">Максимум: <b>6 баллов</b> (2 + 2 + 2). Если ответ сформулирован нестандартно — после проверки можно скорректировать балл вручную.</p>
+          <div class="row-wrap mt-16">
+            <button class="btn btn-primary btn-lg" id="exStartTimed">Вытянуть билет (таймер 30 мин)</button>
+            <button class="btn btn-lg" id="exStartFree">Без таймера</button>
+          </div>
+        </div>
+      `;
+      $$('[data-epm]', root).forEach(b => b.onclick = () => { ui.examPracticeMode = b.dataset.epm; render(); });
+      $('#exStartTimed').onclick = () => startMockExam(true);
+      $('#exStartFree').onclick = () => startMockExam(false);
+      return;
+    }
+
+    const ex = ui.exam;
+    if (ex.phase === 'review') {
+      const rp = ex.report;
+      const tPoints = tid => ex.theoryOverride[tid] !== undefined ? ex.theoryOverride[tid] : ex.theoryGrades[tid].points;
+      const q1Pts = tPoints(ex.theoryQs[0].id);
+      const q2Pts = tPoints(ex.theoryQs[1].id);
+      const total = q1Pts + q2Pts + rp.practicalScore;
+      const max = 6;
+      const pct = Math.round((total / max) * 100);
+      const label = total === 6 ? '5 (Отлично)' : total === 5 ? '5− / 4+ (Очень хорошо)' : total === 4 ? '4 (Хорошо)' : total === 3 ? '3 (Удовл.)' : '2 (Нужно доучить)';
+      const p = ex.practicalProb;
+
+      root.innerHTML = `
+        <div class="stack-16">
+          <div class="card">
+            <div class="row-wrap" style="justify-content:space-between">
+              <div>
+                <span class="chip ${total >= 4 ? 'green' : total === 3 ? 'amber' : 'red'}">${esc(label)}</span>
+                <h2 class="mt-8" style="margin-bottom:4px">Итог по билету: ${total} / ${max} баллов (${pct}%)</h2>
+                <p class="card-subtitle">Вопросы Q${ex.theoryQs[0].id}, Q${ex.theoryQs[1].id} · Практика: ${esc(p.title)}</p>
+              </div>
+              <div class="row-wrap">
+                <button class="btn" id="exEditRetry">Дополнить ответы</button>
+                ${!rp.saved ? `<button class="btn btn-primary" id="exSaveBtn">Сохранить в историю</button>` : '<span class="chip green">Сохранено ✓</span>'}
+                <button class="btn" id="exNewBtn">Новый билет</button>
+              </div>
+            </div>
+            <div class="grid-3 mt-12">
+              <div class="card stat-card"><span class="stat-label">Вопрос 1 (Q${ex.theoryQs[0].id})</span><span class="stat-value">${q1Pts}/2</span><span class="stat-sub">Суть: ${ex.theoryGrades[ex.theoryQs[0].id].pct}%</span></div>
+              <div class="card stat-card"><span class="stat-label">Вопрос 2 (Q${ex.theoryQs[1].id})</span><span class="stat-value">${q2Pts}/2</span><span class="stat-sub">Суть: ${ex.theoryGrades[ex.theoryQs[1].id].pct}%</span></div>
+              <div class="card stat-card"><span class="stat-label">Практика</span><span class="stat-value">${rp.practicalScore}/2</span><span class="stat-sub">${rp.practicalRes.ok ? 'Решено верно' : 'Есть ошибки'}</span></div>
+            </div>
+          </div>
+
+          ${ex.theoryQs.map((t, idx) => {
+            const g = ex.theoryGrades[t.id];
+            const pts = tPoints(t.id);
+            const showFull = !!ex.theoryShowFull[t.id];
+            return `
+              <div class="card">
+                <div class="row-wrap" style="justify-content:space-between">
+                  <span class="chip blue">Вопрос ${idx + 1} · Q${t.id} · ${esc(t.source)}</span>
+                  <span class="chip ${pts === 2 ? 'green' : pts === 1 ? 'amber' : 'red'}">Итоговый балл: ${pts}/2</span>
+                </div>
+                <h3 class="card-title mt-8">${esc(t.title)}</h3>
+                <div class="oral-box">
+                  <div class="text-sm text-soft mb-8"><b>Ваш ответ (${countWords(ex.theoryNotes[t.id])} слов):</b></div>
+                  <div style="white-space:pre-wrap; font-size:13.5px">${ex.theoryNotes[t.id] ? esc(ex.theoryNotes[t.id]) : '<i class="text-soft">(ответ не введён)</i>'}</div>
+                </div>
+                ${renderEssencePanelHtml(g)}
+                <div class="rating-bar">
+                  <span class="text-sm text-soft">Скорректировать вручную (если суть верна своими словами):</span>
+                  <button class="rate-btn weak ${pts === 0 ? 'active' : ''}" data-exovr="${t.id}" data-val="0">0 — Не раскрыто</button>
+                  <button class="rate-btn mid ${pts === 1 ? 'active' : ''}" data-exovr="${t.id}" data-val="1">1 — Частично</button>
+                  <button class="rate-btn good ${pts === 2 ? 'active' : ''}" data-exovr="${t.id}" data-val="2">2 — Суть верна</button>
+                  <button class="btn btn-sm" style="margin-left:auto" data-exfull="${t.id}">${showFull ? 'Скрыть эталон' : 'Полный эталонный ответ'}</button>
+                </div>
+                ${showFull ? `
+                  <div class="answer-content">
+                    <div class="answer-summary"><b>Суть коротко:</b> ${esc(t.summary)}</div>
+                    ${t.sections.map(sec => `<div class="answer-section"><h4>${esc(sec.heading)}</h4><ul>${sec.items.map(it => `<li>${esc(it)}</li>`).join('')}</ul></div>`).join('')}
+                    ${t.cli ? `<pre class="cli-block">${highlightCli(t.cli)}</pre>` : ''}
+                    ${t.traps ? `<div class="trap-box"><strong>Ловушка / важное примечание</strong>${esc(t.traps)}</div>` : ''}
+                  </div>
+                ` : ''}
+              </div>
+            `;
+          }).join('')}
+
+          <div class="card">
+            <h3 class="card-title mb-8">Практическая часть (${rp.practicalScore}/2): ${esc(p.title)}</h3>
+            <div class="result-box ${rp.practicalRes.ok ? 'ok' : 'err'} text-sm">
+              <b>Условие:</b> ${esc(p.prompt)}
+              ${p.type === 'vlsm' ? `<div class="mt-8 row-wrap">${p.subnets.map(s => `<span class="chip">${esc(s.name)}</span>`).join('')}</div>` : ''}
+              ${rp.practicalRes.ok ? '<div class="mt-8"><b>✓ Решено абсолютно верно!</b></div>' : (p.type === 'classful'
+                ? `<ul>${rp.practicalRes.errors.map(e => `<li>${esc(e)}</li>`).join('')}</ul>`
+                : `<div class="mt-8"><b>Каноническое решение (от большей подсети к меньшей):</b></div><ul>${SubnetEngine.solveVlsmCanonical(p.parentIp, p.parentPrefix, p.subnets).allocated.map(a => `<li class="mono">${a.label}: ${a.net}/${a.prefix} (${a.mask}) · ${a.firstHost}–${a.lastHost} · bc ${a.broadcast}</li>`).join('')}</ul>`
+              )}
+            </div>
+            ${p.type === 'classful' && !rp.practicalRes.ok ? (() => {
+              const an = SubnetEngine.analyzeClassful(p.network, p.reqSubnets, p.reqHosts);
+              return `<div class="result-box warn text-sm mt-12"><b>Разбор:</b> ${esc(p.network)} — класс <b>${an.cls}</b> (/${an.defaultPrefix}, свободно ${an.availableBits} бит). Нужно S≥${an.minS} + H≥${an.minH} = ${an.minS + an.minH} бит. ${an.possible ? `Подходящие маски: ${an.validPrefixes.map(v => `<code>/${v.prefix}</code>`).join(', ')}.` : '<b>В классовой адресации невозможно!</b>'}</div>`;
+            })() : ''}
+          </div>
+        </div>
+      `;
+
+      $$('[data-exovr]', root).forEach(b => b.onclick = () => {
+        const tid = Number(b.dataset.exovr);
+        const val = Number(b.dataset.val);
+        ex.theoryOverride[tid] = val;
+        Store.setSelfRating(tid, val === 2 ? 'good' : val === 1 ? 'mid' : 'weak');
+        render();
+      });
+      $$('[data-exfull]', root).forEach(b => b.onclick = () => {
+        const tid = Number(b.dataset.exfull);
+        ex.theoryShowFull[tid] = !ex.theoryShowFull[tid];
+        render();
+      });
+      $('#exEditRetry').onclick = () => { ex.phase = 'running'; render(); };
+      if ($('#exSaveBtn')) $('#exSaveBtn').onclick = () => {
+        const now = new Date();
+        Store.pushExamResult({
+          date: now.toLocaleString('ru-RU', { day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' }),
+          score: total,
+          max,
+          pct,
+          label: `${label} (Q${ex.theoryQs[0].id}, Q${ex.theoryQs[1].id})`
+        });
+        rp.saved = true;
+        toast('Билет сохранён в историю!');
+        render();
+      };
+      $('#exNewBtn').onclick = () => { ui.exam = null; render(); };
+      return;
+    }
+
+    // Running exam (2 open questions + 1 practical problem)
+    const m = String(Math.floor(Math.max(0, ex.secsLeft) / 60)).padStart(2, '0');
+    const sec = String(Math.max(0, ex.secsLeft) % 60).padStart(2, '0');
+    const p = ex.practicalProb;
+
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div>
+              <h3 class="card-title">Билет в процессе (2 вопроса + 1 практика)</h3>
+              <p class="card-subtitle">Пишите своими словами, главное — передать основную суть, определения, сравнения и ключевые детали</p>
+            </div>
+            <div class="row-wrap">
+              ${ex.useTimer ? `<span class="exam-timer ${ex.secsLeft <= 180 ? 'urgent' : ''}" id="examTimerDisplay">${m}:${sec}</span>` : ''}
+              <button class="btn btn-primary" id="exSubmitBtn">Проверить билет</button>
+              <button class="btn btn-ghost btn-sm" id="exCancelBtn">Выйти</button>
+            </div>
+          </div>
+        </div>
+
+        ${ex.theoryQs.map((t, i) => `
+          <div class="card">
+            <div class="exam-q-head">
+              <div class="row-wrap">
+                <span class="chip blue">Теория · Вопрос ${i + 1} из 2 (Q${t.id})</span>
+                ${micBtnHtml(`exam-${t.id}`)}
+              </div>
+              <span class="word-counter" data-exwc="${t.id}">Слов: ${countWords(ex.theoryNotes[t.id] || '')}</span>
+            </div>
+            <h3 class="card-title mb-12">${esc(t.title)}</h3>
+            <textarea class="textarea answer-textarea-lg" data-exnote="${t.id}" placeholder="Дайте полноценный ответ своими словами или нажмите «Надиктовать»...">${esc(ex.theoryNotes[t.id] || '')}</textarea>
+            ${voiceInterimHtml(`exam-${t.id}`)}
+          </div>
+        `).join('')}
+
+        <div class="card">
+          <div class="exam-q-head">
+            <span class="chip purple">Практическая часть · ${p.type === 'classful' ? 'Классовая адресация' : 'Бесклассовая адресация (VLSM)'}</span>
+          </div>
+          <h3 class="card-title mb-8">${esc(p.title)}</h3>
+          <div class="result-box info mb-12">
+            ${esc(p.prompt)}
+            ${p.type === 'vlsm' ? `<div class="row-wrap mt-8">${p.subnets.map(s => `<span class="chip">${esc(s.name)}</span>`).join('')}</div>` : ''}
+          </div>
+          ${p.type === 'classful' ? `
+            <div class="row-wrap mb-12">
+              ${['A', 'B', 'C'].map(c => `<button class="tab-btn ${ex.classfulAns.cls === c ? 'active' : ''}" data-excls="${c}">Класс ${c} (/${c === 'A' ? 8 : c === 'B' ? 16 : 24})</button>`).join('')}
+              <label class="row-wrap text-sm" style="margin-left:10px; cursor:pointer">
+                <input type="checkbox" id="exImp" ${ex.classfulAns.impossible ? 'checked' : ''} />
+                <span><b>Невозможно в классовой адресации</b></span>
+              </label>
+            </div>
+            <div class="field mb-12" style="max-width:320px; ${ex.classfulAns.impossible ? 'opacity:0.45;pointer-events:none' : ''}">
+              <label>Итоговая маска или префикс</label>
+              <input class="input mono" id="exMask" placeholder="255.255.255.0 или /24" value="${esc(ex.classfulAns.mask)}" />
+            </div>
+            <div id="exBitsLive">${renderBitsBarHtml(ex.classfulAns.cls, ex.classfulAns.mask)}</div>
+          ` : `
+            <div class="mb-12" id="exVlsmBar">${renderVlsmBarHtml(p, ex.vlsmRows)}</div>
+            <div class="table-wrap">
+              <table class="data-table vlsm-table">
+                <thead><tr><th>Подсеть</th><th>Адрес сети</th><th>Префикс/маска</th><th>Первый хост</th><th>Последний хост</th><th>Broadcast</th></tr></thead>
+                <tbody>
+                  ${p.subnets.map((sub, i) => `
+                    <tr>
+                      <td><b>${esc(sub.name)}</b></td>
+                      <td><input class="input" data-exvr="${i}" data-exvf="net" placeholder="${esc(p.parentIp)}" value="${esc((ex.vlsmRows[i]||{}).net || '')}" /></td>
+                      <td><input class="input pfx" data-exvr="${i}" data-exvf="mask" placeholder="/25" value="${esc((ex.vlsmRows[i]||{}).mask || '')}" /></td>
+                      <td><input class="input" data-exvr="${i}" data-exvf="first" value="${esc((ex.vlsmRows[i]||{}).first || '')}" /></td>
+                      <td><input class="input" data-exvr="${i}" data-exvf="last" value="${esc((ex.vlsmRows[i]||{}).last || '')}" /></td>
+                      <td><input class="input" data-exvr="${i}" data-exvf="broadcast" value="${esc((ex.vlsmRows[i]||{}).broadcast || '')}" /></td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          `}
+          <div class="row-wrap mt-16" style="justify-content:flex-end">
+            <button class="btn btn-primary btn-lg" id="exSubmitBtnBottom">Сдать билет и проверить суть</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $$('[data-exnote]', root).forEach(ta => ta.oninput = () => {
+      const tid = Number(ta.dataset.exnote);
+      ex.theoryNotes[tid] = ta.value;
+      const wc = $(`[data-exwc="${tid}"]`, root);
+      if (wc) wc.textContent = `Слов: ${countWords(ta.value)}`;
+    });
+    bindMicButtons(root, (key, spoken) => {
+      const tid = Number(key.replace('exam-', ''));
+      const ta = $(`[data-exnote="${tid}"]`, root);
+      const next = VoiceDictation.appendSpoken(ex.theoryNotes[tid] || '', spoken);
+      ex.theoryNotes[tid] = next;
+      if (ta) {
+        ta.value = next;
+        ta.scrollTop = ta.scrollHeight;
+      }
+      const wc = $(`[data-exwc="${tid}"]`, root);
+      if (wc) wc.textContent = `Слов: ${countWords(next)}`;
+    });
+
+    if (p.type === 'classful') {
+      $$('[data-excls]', root).forEach(b => b.onclick = () => { ex.classfulAns.cls = b.dataset.excls; render(); });
+      $('#exImp').onchange = e => { ex.classfulAns.impossible = e.target.checked; render(); };
+      $('#exMask').oninput = e => {
+        ex.classfulAns.mask = e.target.value;
+        $('#exBitsLive').innerHTML = renderBitsBarHtml(ex.classfulAns.cls, ex.classfulAns.mask);
+      };
+    } else {
+      $$('[data-exvr]', root).forEach(inp => inp.oninput = () => {
+        const i = Number(inp.dataset.exvr);
+        if (!ex.vlsmRows[i]) ex.vlsmRows[i] = {};
+        ex.vlsmRows[i][inp.dataset.exvf] = inp.value;
+        $('#exVlsmBar').innerHTML = renderVlsmBarHtml(p, ex.vlsmRows);
+      });
+    }
+
+    $('#exSubmitBtn').onclick = finishMockExam;
+    $('#exSubmitBtnBottom').onclick = finishMockExam;
+    $('#exCancelBtn').onclick = () => {
+      stopExamTimer();
+      if (window.VoiceDictation) VoiceDictation.stop();
+      ui.exam = null;
+      render();
+    };
+  }
+
+  // ===== Global Listeners & Init =====
+  function init() {
+    applyTheme(Store.get().theme || 'light');
+
+    $$('.nav-item').forEach(btn => btn.onclick = () => navigate(btn.dataset.view));
+    $('#quickDiagnosticBtn').onclick = () => navigate('exam');
+
+    $('#themeToggle').onclick = () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      applyTheme(next);
+      Store.setTheme(next);
+    };
+
+    $('#mobileMenuOpen').onclick = () => {
+      $('#sidebar').classList.add('open');
+      $('#sidebarBackdrop').classList.add('open');
+    };
+    $('#mobileMenuClose').onclick = closeMobileMenu;
+    $('#sidebarBackdrop').onclick = closeMobileMenu;
+
+    $('#importProgressInput').onchange = e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          Store.importJson(String(reader.result));
+          applyTheme(Store.get().theme || 'light');
+          render();
+          toast('Прогресс импортирован!');
+        } catch (err) {
+          toast('Ошибка чтения JSON файла');
+        }
+      };
+      reader.readAsText(file);
+      e.target.value = '';
+    };
+
+    // Keyboard shortcuts for flashcards & quiz
+    document.addEventListener('keydown', e => {
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+      if (currentView === 'flashcards' && ui.fcList.length) {
+        const card = ui.fcList[ui.fcIndex];
+        if (e.code === 'Space') {
+          e.preventDefault();
+          ui.fcFlipped = !ui.fcFlipped;
+          const el = $('#fcFlip');
+          if (el) el.classList.toggle('flipped', ui.fcFlipped);
+        } else if (e.key === 'ArrowRight') {
+          ui.fcIndex = (ui.fcIndex + 1) % ui.fcList.length;
+          ui.fcFlipped = false;
+          render();
+        } else if (e.key === 'ArrowLeft') {
+          ui.fcIndex = (ui.fcIndex - 1 + ui.fcList.length) % ui.fcList.length;
+          ui.fcFlipped = false;
+          render();
+        } else if (['1', '2', '3'].includes(e.key) && card) {
+          const map = { '1': 'weak', '2': 'mid', '3': 'good' };
+          Store.rateFlashcard(card.id, map[e.key]);
+          if (ui.fcIndex + 1 < ui.fcList.length) ui.fcIndex++;
+          ui.fcFlipped = false;
+          render();
+        }
+      } else if (currentView === 'quiz' && ui.quizSession && ui.quizSession.answered && e.key === 'Enter') {
+        const s = ui.quizSession;
+        if (s.index < s.questions.length) {
+          s.index++;
+          s.selected = [];
+          s.answered = false;
+          render();
+        }
+      }
+    });
+
+    initCliLab('cli-ssh');
+    rebuildFcList(false);
+    render();
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})();
