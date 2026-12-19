@@ -151,20 +151,38 @@
     return json;
   }
 
+  async function withRetry(fn, attempts = 2, timeoutMs = 9000, msg = 'Таймаут ответа от Supabase.') {
+    let lastErr = null;
+    for (let i = 0; i < attempts; i++) {
+      try {
+        return await withTimeout(fn(), timeoutMs, msg);
+      } catch (e) {
+        lastErr = e;
+        if (i + 1 < attempts) await new Promise(r => setTimeout(r, 350));
+      }
+    }
+    throw lastErr;
+  }
+
   async function loadProfileAndData(authUser, expectedEpoch) {
-    // Параллельно загружаем профиль и прогресс (1 round-trip вместо 2!)
-    const [profRes, progRes] = await Promise.all([
-      sb
-        .from('profiles')
-        .select('id, username_key, display_name, role, created_at, last_login_at')
-        .eq('id', authUser.id)
-        .maybeSingle(),
-      sb
-        .from('user_progress')
-        .select('data, updated_at')
-        .eq('user_id', authUser.id)
-        .maybeSingle()
-    ]);
+    // Параллельно загружаем профиль и прогресс с автоповтором при сбое HTTP/2
+    const [profRes, progRes] = await withRetry(
+      () => Promise.all([
+        sb
+          .from('profiles')
+          .select('id, username_key, display_name, role, created_at, last_login_at')
+          .eq('id', authUser.id)
+          .maybeSingle(),
+        sb
+          .from('user_progress')
+          .select('data, updated_at')
+          .eq('user_id', authUser.id)
+          .maybeSingle()
+      ]),
+      2,
+      8000,
+      'Таймаут загрузки профиля из Supabase.'
+    );
 
     if (expectedEpoch !== undefined && expectedEpoch !== authEpoch) return null;
 
@@ -320,18 +338,14 @@
     }
 
     try {
-      // Обновляем last_login_at в фоне, не задерживая вход пользователя
-      sb.from('profiles')
-        .update({ last_login_at: new Date().toISOString() })
-        .eq('id', authRes.data.user.id)
-        .then(() => {})
-        .catch(() => {});
-
-      await withTimeout(
-        loadProfileAndData(authRes.data.user, myEpoch),
-        15000,
-        'Не удалось загрузить профиль (таймаут). Попробуйте ещё раз.'
-      );
+      await loadProfileAndData(authRes.data.user, myEpoch);
+      // Обновляем last_login_at позже в фоне, чтобы не конкурировать с загрузкой профиля
+      setTimeout(() => {
+        sb.from('profiles')
+          .update({ last_login_at: new Date().toISOString() })
+          .eq('id', authRes.data.user.id)
+          .then(() => {}, () => {});
+      }, 600);
       return { ok: true, user: currentUser };
     } catch (e) {
       return { ok: false, error: e && e.message ? e.message : 'Не удалось загрузить профиль.' };
@@ -391,8 +405,8 @@
       adminUsersCache = [];
       return [];
     }
-    const [profRes, progRes] = await withTimeout(
-      Promise.all([
+    const [profRes, progRes] = await withRetry(
+      () => Promise.all([
         sb
           .from('profiles')
           .select('id, username_key, display_name, role, created_at, last_login_at')
@@ -401,7 +415,8 @@
           .from('user_progress')
           .select('user_id, data, updated_at')
       ]),
-      15000,
+      2,
+      8000,
       'Таймаут загрузки списка пользователей.'
     );
 
