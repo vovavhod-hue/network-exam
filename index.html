@@ -2,14 +2,14 @@
 <html lang="ru" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Сетевой Экзамен — проверка знаний по курсу «Компьютерные сети»</title>
   <meta name="theme-color" content="#2563eb" />
-  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png?v=15" />
-  <link rel="icon" type="image/png" sizes="64x64" href="icons/favicon-64.png?v=15" />
-  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png?v=15" />
-  <link rel="manifest" href="manifest.webmanifest?v=15" />
-  <link rel="stylesheet" href="styles.css?v=15" />
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png?v=16" />
+  <link rel="icon" type="image/png" sizes="64x64" href="icons/favicon-64.png?v=16" />
+  <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png?v=16" />
+  <link rel="manifest" href="manifest.webmanifest?v=16" />
+  <link rel="stylesheet" href="styles.css?v=16" />
 </head>
 <body>
   <!-- Auth Gate (shown when not signed in) -->
@@ -85,6 +85,11 @@
           <span>Общий чат</span>
           <span class="nav-badge dot" id="badgeChatUnread" hidden title="Новые сообщения">●</span>
         </button>
+        <button class="nav-item" data-view="dm">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+          <span>Личные чаты</span>
+          <span class="nav-badge" id="badgeDmUnread" hidden>0</span>
+        </button>
         <button class="nav-item" data-view="reviews">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
           <span>Отзывы</span>
@@ -158,6 +163,9 @@
   <!-- Feedback modal -->
   <div class="modal-backdrop" id="feedbackModal" hidden></div>
 
+  <!-- Public Profile modal -->
+  <div class="modal-backdrop" id="publicProfileModal" hidden></div>
+
   <!-- Toast notifications -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
@@ -170,18 +178,18 @@
   <script src="data/quiz.js"></script>
   <script src="data/flashcards.js"></script>
   <script src="data/cli-labs.js"></script>
-  <script src="data/config-bugs.js?v=15"></script>
-  <script src="data/practical.js?v=15"></script>
+  <script src="data/config-bugs.js?v=16"></script>
+  <script src="data/practical.js?v=16"></script>
   <script src="data/rubrics.js"></script>
-  <script src="js/storage.js?v=15"></script>
-  <script src="js/subnet.js?v=15"></script>
+  <script src="js/storage.js?v=16"></script>
+  <script src="js/subnet.js?v=16"></script>
   <script src="js/grader.js"></script>
   <script src="js/voice.js"></script>
-  <script src="js/app.js?v=15"></script>
+  <script src="js/app.js?v=16"></script>
   <script>
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
       window.addEventListener('load', function () {
-        navigator.serviceWorker.register('./sw.js?v=15').catch(function () {});
+        navigator.serviceWorker.register('./sw.js?v=16').catch(function () {});
       });
     }
   </script>

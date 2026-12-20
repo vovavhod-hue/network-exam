@@ -382,6 +382,16 @@
   let duelsPromise = null;
   let duelsLoading = false;
   let duelsError = '';
+  let dmThreadsCache = [];
+  let dmUnreadCount = 0;
+  let dmMessagesCache = {};
+  let directoryUsersCache = [];
+  let dmLoading = false;
+  let dmError = '';
+  let adminDmThreadsCache = [];
+  let adminDmMessagesCache = {};
+  let adminDmLoading = false;
+  let adminDmError = '';
   let authEpoch = 0;
   let syncTimer = null;
   let syncInFlight = false;
@@ -397,6 +407,16 @@
   let chatMetaListeners = [];
   let dailyListeners = [];
   let duelsListeners = [];
+  let dmListeners = [];
+  let adminDmListeners = [];
+
+  function notifyDm() {
+    dmListeners.forEach(fn => { try { fn(); } catch (e) {} });
+  }
+
+  function notifyAdminDm() {
+    adminDmListeners.forEach(fn => { try { fn(); } catch (e) {} });
+  }
 
   function notifyDuels() {
     duelsListeners.forEach(fn => { try { fn(); } catch (e) {} });
@@ -653,16 +673,20 @@
       setTimeout(() => {
         adminRefreshUsers().catch(() => {});
         adminRefreshFeedback().catch(() => {});
+        adminRefreshDmThreads().catch(() => {});
       }, 0);
     } else {
       adminUsersCache = [];
       feedbackAdminCache = [];
+      adminDmThreadsCache = [];
+      adminDmMessagesCache = {};
     }
     setTimeout(() => {
       refreshMyFeedback().catch(() => {});
       pingOnline().catch(() => {});
       refreshChatMeta().catch(() => {});
       refreshDuelsOverview(true).catch(() => {});
+      refreshDmUnreadCount().catch(() => {});
     }, 250);
     return currentUser;
   }
@@ -989,6 +1013,16 @@
     duelsPromise = null;
     duelsLoading = false;
     duelsError = '';
+    dmThreadsCache = [];
+    dmUnreadCount = 0;
+    dmMessagesCache = {};
+    directoryUsersCache = [];
+    dmLoading = false;
+    dmError = '';
+    adminDmThreadsCache = [];
+    adminDmMessagesCache = {};
+    adminDmLoading = false;
+    adminDmError = '';
     if (sb) {
       // Локальный выход с ограничением по времени + гарантированная очистка токена
       try { await Promise.race([sb.auth.signOut({ scope: 'local' }), sleep(1200)]); } catch (e) {}
@@ -1455,6 +1489,7 @@
 
       reviewsCache = rows.map(r => ({
         id: r.id,
+        authorId: r.author_id || null,
         isMine: !!r.is_mine,
         authorName: censorNickname(r.author_name || 'Участник'),
         authorAvatar: sanitizeAvatarUrl(r.author_avatar),
@@ -1623,6 +1658,7 @@
   function mapChatRow(m) {
     return {
       id: m.id,
+      authorId: m.author_id || null,
       isMine: !!m.is_mine,
       isPinned: !!m.is_pinned,
       authorName: censorNickname(m.author_name || 'Участник'),
@@ -1966,6 +2002,7 @@
       if (myEpoch !== authEpoch || !currentUser) return [];
       dailyCache = rows.map(r => ({
         rank: Number(r.rank) || 0,
+        userId: r.user_id || null,
         displayName: censorNickname(r.display_name || 'Участник'),
         avatarUrl: sanitizeAvatarUrl(r.avatar_url),
         isMe: !!r.is_me,
@@ -2077,6 +2114,7 @@
   function mapDuelSide(s) {
     if (!s || typeof s !== 'object') return null;
     return {
+      userId: s.user_id || null,
       name: censorNickname(s.name || 'Игрок'),
       avatarUrl: sanitizeAvatarUrl(s.avatar_url),
       rating: Number(s.rating) || 1000,
@@ -2153,6 +2191,7 @@
         myDuels: Array.isArray(b.my_duels) ? b.my_duels.map(mapDuel).filter(Boolean) : [],
         leaderboard: Array.isArray(b.leaderboard) ? b.leaderboard.map(r => ({
           rank: Number(r.rank) || 0,
+          userId: r.user_id || null,
           displayName: censorNickname(r.display_name || 'Игрок'),
           avatarUrl: sanitizeAvatarUrl(r.avatar_url),
           isMe: !!r.is_me,
@@ -2243,6 +2282,333 @@
     return callDuelRpc('get_duel_detail', { p_duel_id: duelId }, 'Не удалось загрузить дуэль');
   }
 
+  // ===== Direct Messages (DM), Directory, Public Profiles & Admin DM Reader =====
+  function dmPairKey(a, b) {
+    return [String(a || ''), String(b || '')].sort().join('::');
+  }
+
+  async function refreshDmUnreadCount() {
+    if (!sb || !currentUser) { dmUnreadCount = 0; return 0; }
+    const myEpoch = authEpoch;
+    try {
+      const res = await restFetch('rpc/get_dm_unread_count', { method: 'POST', body: '{}' }, {
+        timeouts: [4000, 6000],
+        fallbackTimeouts: [4000, 6000],
+        timeoutMsg: 'Таймаут счётчика ЛС.'
+      });
+      if (!res.ok) return dmUnreadCount;
+      const val = tryParseJson(res.text);
+      if (myEpoch !== authEpoch || !currentUser) return 0;
+      if (typeof val === 'number') {
+        dmUnreadCount = val;
+        notifyDm();
+      }
+      return dmUnreadCount;
+    } catch (e) {
+      return dmUnreadCount;
+    }
+  }
+
+  async function refreshDirectoryUsers() {
+    if (!sb || !currentUser) { directoryUsersCache = []; return []; }
+    const myEpoch = authEpoch;
+    const res = await restFetch('rpc/get_directory_users', { method: 'POST', body: '{}' }, {
+      timeouts: [4500, 6500],
+      fallbackTimeouts: [4500, 6500],
+      timeoutMsg: 'Таймаут списка участников.'
+    });
+    if (!res.ok) throw new Error(parseRestError(res, 'Не удалось загрузить участников'));
+    const rows = tryParseJson(res.text) || [];
+    if (myEpoch !== authEpoch || !currentUser) return [];
+    directoryUsersCache = rows.map(u => ({
+      userId: u.user_id,
+      displayName: censorNickname(u.display_name || 'Участник'),
+      avatarUrl: sanitizeAvatarUrl(u.avatar_url),
+      isAdmin: !!u.is_admin,
+      isOnline: !!u.is_online,
+      isMe: u.user_id === currentUser.id
+    }));
+    notifyDm();
+    return directoryUsersCache;
+  }
+
+  async function refreshDmThreads(silent = false) {
+    if (!sb || !currentUser) { dmThreadsCache = []; return []; }
+    const myEpoch = authEpoch;
+    if (!silent) { dmLoading = true; dmError = ''; notifyDm(); }
+    try {
+      const res = await restFetch('rpc/get_dm_threads', { method: 'POST', body: '{}' }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут загрузки диалогов.'
+      });
+      if (!res.ok) throw new Error(parseRestError(res, 'Ошибка загрузки диалогов'));
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !currentUser) return [];
+      dmThreadsCache = rows.map(t => ({
+        peerId: t.peer_id,
+        peerName: censorNickname(t.peer_name || 'Участник'),
+        peerAvatar: sanitizeAvatarUrl(t.peer_avatar),
+        peerIsAdmin: !!t.peer_is_admin,
+        peerOnline: !!t.peer_online,
+        lastMessage: String(t.last_message || ''),
+        lastAt: t.last_at || null,
+        lastFromMe: !!t.last_from_me,
+        unreadCount: Number(t.unread_count) || 0
+      }));
+      dmUnreadCount = dmThreadsCache.reduce((sum, t) => sum + t.unreadCount, 0);
+      dmError = '';
+      return dmThreadsCache;
+    } catch (e) {
+      if (myEpoch === authEpoch && !silent) dmError = e && e.message ? e.message : 'Ошибка загрузки диалогов.';
+      throw e;
+    } finally {
+      dmLoading = false;
+      notifyDm();
+    }
+  }
+
+  async function refreshDmMessages(peerId, silent = false) {
+    if (!sb || !currentUser || !peerId) return [];
+    const myEpoch = authEpoch;
+    if (!silent) { dmLoading = true; dmError = ''; notifyDm(); }
+    try {
+      const res = await restFetch('rpc/get_dm_messages', {
+        method: 'POST',
+        body: JSON.stringify({ p_peer_id: peerId, p_limit: 100 })
+      }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут загрузки переписки.'
+      });
+      if (!res.ok) throw new Error(parseRestError(res, 'Ошибка загрузки сообщений'));
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !currentUser) return [];
+      dmMessagesCache[peerId] = rows.map(m => ({
+        id: m.id,
+        isMine: !!m.is_mine,
+        senderId: m.sender_id,
+        senderName: censorNickname(m.sender_name || 'Участник'),
+        senderAvatar: sanitizeAvatarUrl(m.sender_avatar),
+        senderIsAdmin: !!m.sender_is_admin,
+        message: String(m.message || ''),
+        readAt: m.read_at || null,
+        createdAt: m.created_at || null
+      }));
+      // Обновляем локальный счётчик непрочитанных по этому диалогу
+      dmThreadsCache = dmThreadsCache.map(t => t.peerId === peerId ? Object.assign({}, t, { unreadCount: 0 }) : t);
+      dmUnreadCount = dmThreadsCache.reduce((sum, t) => sum + t.unreadCount, 0);
+      dmError = '';
+      return dmMessagesCache[peerId];
+    } catch (e) {
+      if (myEpoch === authEpoch && !silent) dmError = e && e.message ? e.message : 'Ошибка загрузки переписки.';
+      throw e;
+    } finally {
+      dmLoading = false;
+      notifyDm();
+    }
+  }
+
+  async function sendDm(recipientId, message) {
+    if (!sb || !currentUser) return { ok: false, error: 'Сначала войдите в профиль.' };
+    const text = String(message || '').trim();
+    if (!text) return { ok: false, error: 'Введите сообщение.' };
+    if (text.length > 1000) return { ok: false, error: 'Сообщение слишком длинное (макс. 1000 символов).' };
+    let res;
+    try {
+      res = await restFetch('rpc/send_dm', {
+        method: 'POST',
+        body: JSON.stringify({ p_recipient_id: recipientId, p_message: text })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут отправки сообщения.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось отправить сообщение') };
+    const row = tryParseJson(res.text);
+    if (row && row.id) {
+      const msg = {
+        id: row.id,
+        isMine: true,
+        senderId: currentUser.id,
+        senderName: censorNickname(currentUser.displayName),
+        senderAvatar: sanitizeAvatarUrl(currentUser.avatarUrl),
+        senderIsAdmin: isAdmin(),
+        message: String(row.message || text),
+        readAt: row.read_at || null,
+        createdAt: row.created_at || new Date().toISOString()
+      };
+      const cur = dmMessagesCache[recipientId] || [];
+      dmMessagesCache[recipientId] = [...cur, msg];
+      notifyDm();
+      refreshDmThreads(true).catch(() => {});
+    }
+    return { ok: true };
+  }
+
+  async function deleteDm(messageId, peerId) {
+    if (!sb || !currentUser || !messageId) return { ok: false, error: 'Не удалось удалить сообщение.' };
+    let res;
+    try {
+      res = await restFetch('rpc/delete_dm', {
+        method: 'POST',
+        body: JSON.stringify({ p_message_id: messageId })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут удаления.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось удалить сообщение') };
+    if (peerId && dmMessagesCache[peerId]) {
+      dmMessagesCache[peerId] = dmMessagesCache[peerId].filter(m => m.id !== messageId);
+    }
+    notifyDm();
+    refreshDmThreads(true).catch(() => {});
+    return { ok: true };
+  }
+
+  async function adminRefreshDmThreads() {
+    if (!sb || !isAdmin()) { adminDmThreadsCache = []; return []; }
+    const myEpoch = authEpoch;
+    adminDmLoading = true;
+    adminDmError = '';
+    notifyAdminDm();
+    try {
+      const res = await restFetch('rpc/admin_get_dm_threads', { method: 'POST', body: '{}' }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут загрузки личных чатов.'
+      });
+      if (!res.ok) throw new Error(parseRestError(res, 'Ошибка загрузки личных чатов'));
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !isAdmin()) return [];
+      adminDmThreadsCache = rows.map(t => ({
+        userAId: t.user_a_id,
+        userAName: censorNickname(t.user_a_name || 'Участник'),
+        userAAvatar: sanitizeAvatarUrl(t.user_a_avatar),
+        userBId: t.user_b_id,
+        userBName: censorNickname(t.user_b_name || 'Участник'),
+        userBAvatar: sanitizeAvatarUrl(t.user_b_avatar),
+        msgCount: Number(t.msg_count) || 0,
+        lastMessage: String(t.last_message || ''),
+        lastAt: t.last_at || null
+      }));
+      adminDmError = '';
+      return adminDmThreadsCache;
+    } catch (e) {
+      if (myEpoch === authEpoch) adminDmError = e && e.message ? e.message : 'Ошибка загрузки переписок.';
+      throw e;
+    } finally {
+      adminDmLoading = false;
+      notifyAdminDm();
+    }
+  }
+
+  async function adminRefreshDmMessages(userA, userB) {
+    if (!sb || !isAdmin() || !userA || !userB) return [];
+    const myEpoch = authEpoch;
+    adminDmLoading = true;
+    adminDmError = '';
+    notifyAdminDm();
+    try {
+      const res = await restFetch('rpc/admin_get_dm_messages', {
+        method: 'POST',
+        body: JSON.stringify({ p_user_a: userA, p_user_b: userB, p_limit: 200 })
+      }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут загрузки переписки.'
+      });
+      if (!res.ok) throw new Error(parseRestError(res, 'Ошибка загрузки переписки'));
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !isAdmin()) return [];
+      const key = dmPairKey(userA, userB);
+      adminDmMessagesCache[key] = rows.map(m => ({
+        id: m.id,
+        senderId: m.sender_id,
+        senderName: censorNickname(m.sender_name || 'Участник'),
+        senderAvatar: sanitizeAvatarUrl(m.sender_avatar),
+        recipientName: censorNickname(m.recipient_name || 'Участник'),
+        message: String(m.message || ''),
+        readAt: m.read_at || null,
+        createdAt: m.created_at || null
+      }));
+      adminDmError = '';
+      return adminDmMessagesCache[key];
+    } catch (e) {
+      if (myEpoch === authEpoch) adminDmError = e && e.message ? e.message : 'Ошибка загрузки переписки.';
+      throw e;
+    } finally {
+      adminDmLoading = false;
+      notifyAdminDm();
+    }
+  }
+
+  async function fetchPublicProfile(userId) {
+    if (!sb || !currentUser || !userId) return { ok: false, error: 'Профиль недоступен.' };
+    let res;
+    try {
+      res = await restFetch('rpc/get_public_profile', {
+        method: 'POST',
+        body: JSON.stringify({ p_user_id: userId })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут загрузки профиля.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось загрузить профиль') };
+    const p = tryParseJson(res.text);
+    if (!p || !p.user_id) return { ok: false, error: 'Профиль не найден.' };
+    const d = p.duels || {};
+    return {
+      ok: true,
+      profile: {
+        userId: p.user_id,
+        displayName: censorNickname(p.display_name || 'Участник'),
+        avatarUrl: sanitizeAvatarUrl(p.avatar_url),
+        isAdmin: !!p.is_admin,
+        isMe: !!p.is_me,
+        createdAt: p.created_at || null,
+        lastSeenAt: p.last_seen_at || null,
+        isOnline: !!p.is_online,
+        overall: Number(p.overall) || 0,
+        theoryPct: Number(p.theory_pct) || 0,
+        covered: Number(p.covered) || 0,
+        practicalSolved: Number(p.practical_solved) || 0,
+        customSolved: Number(p.custom_solved) || 0,
+        cliSolved: Number(p.cli_solved) || 0,
+        bugsSolved: Number(p.bugs_solved) || 0,
+        fcKnown: Number(p.fc_known) || 0,
+        examsCount: Number(p.exams_count) || 0,
+        bestExamPct: p.best_exam_pct === null || p.best_exam_pct === undefined ? null : Number(p.best_exam_pct),
+        openAttempts: Number(p.open_attempts) || 0,
+        blitzCount: Number(p.blitz_count) || 0,
+        randomPracticalCount: Number(p.random_practical_count) || 0,
+        reviewsCount: Number(p.reviews_count) || 0,
+        lbRank: p.lb_rank ? Number(p.lb_rank) : null,
+        topics: Array.isArray(p.topics) ? p.topics : [],
+        duels: {
+          rating: Number(d.rating) || 1000,
+          peakRating: Number(d.peak_rating) || 1000,
+          wins: Number(d.wins) || 0,
+          losses: Number(d.losses) || 0,
+          draws: Number(d.draws) || 0,
+          streak: Number(d.streak) || 0,
+          bestStreak: Number(d.best_streak) || 0
+        }
+      }
+    };
+  }
+
   // ===== Leaderboard API (server-side SECURITY DEFINER RPC, zero PII leak) =====
   async function refreshLeaderboard() {
     if (!sb || !currentUser) {
@@ -2273,6 +2639,7 @@
 
       leaderboardCache = rows.map(r => ({
         rank: Number(r.rank) || 0,
+        userId: r.user_id || null,
         displayName: censorNickname(r.display_name || 'Участник'),
         avatarUrl: sanitizeAvatarUrl(r.avatar_url),
         isAdmin: !!r.is_admin,
@@ -2544,6 +2911,29 @@
     cancelDuel,
     getDuelDetail,
     onDuelsChange: fn => { duelsListeners.push(fn); },
+    // DMs, Directory, Public Profiles & Admin DM Reader
+    dmPairKey,
+    getDmThreads: () => dmThreadsCache.slice(),
+    getDmMessages: peerId => (dmMessagesCache[peerId] || []).slice(),
+    getDmUnreadCount: () => dmUnreadCount,
+    getDirectoryUsers: () => directoryUsersCache.slice(),
+    isDmLoading: () => dmLoading,
+    getDmError: () => dmError,
+    refreshDmUnreadCount,
+    refreshDirectoryUsers,
+    refreshDmThreads,
+    refreshDmMessages,
+    sendDm,
+    deleteDm,
+    onDmChange: fn => { dmListeners.push(fn); },
+    adminGetDmThreads: () => adminDmThreadsCache.slice(),
+    adminGetDmMessages: (a, b) => (adminDmMessagesCache[dmPairKey(a, b)] || []).slice(),
+    isAdminDmLoading: () => adminDmLoading,
+    getAdminDmError: () => adminDmError,
+    adminRefreshDmThreads,
+    adminRefreshDmMessages,
+    onAdminDmChange: fn => { adminDmListeners.push(fn); },
+    fetchPublicProfile,
     // Achievements
     computeAchievementsFor,
     // Leaderboard & nickname filter

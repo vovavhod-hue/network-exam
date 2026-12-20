@@ -54,6 +54,7 @@
     leaderboard: { title: 'Таблица лидеров', sub: 'Рейтинг участников по общей готовности — первому месту достаётся корона' },
     duels: { title: 'Дуэли и рейтинг (Elo)', sub: 'Кто быстрее настроит роутер/коммутатор, разобьёт подсеть или ответит на билет' },
     chat: { title: 'Общий чат', sub: 'Живое общение всех участников — задавайте вопросы и помогайте друг другу' },
+    dm: { title: 'Личные чаты', sub: 'Переписка с участниками один на один — нажмите на любого ученика, чтобы открыть диалог' },
     reviews: { title: 'Отзывы о сайте', sub: 'Оценка и впечатления участников — администратор может модерировать отзывы' },
     quiz: { title: 'Тест-разминка (опционально)', sub: 'На экзамене теста нет — используйте для быстрой проверки терминов и портов' },
     profile: { title: 'Мой профиль и статистика', sub: 'Личная успеваемость, история билетов, смена пароля и резервная копия прогресса' },
@@ -166,6 +167,14 @@
     chatDraft: '',
     chatPollId: null,
     onlineHeartbeatId: null,
+    // Direct Messages & Public Profile Modal
+    dmPeerId: null,
+    dmSearch: '',
+    dmDraft: '',
+    dmPollId: null,
+    pubProfileOpen: false,
+    adminDmPair: null, // { userAId, userAName, userBId, userBName }
+    adminDmSearch: '',
     // Duels & Elo
     duelsTab: 'lobby', // 'lobby' | 'mine' | 'rating'
     duelCreateMode: 'mix',
@@ -212,6 +221,7 @@
       if (document.visibilityState !== 'visible' || !Store.isAuthenticated()) return;
       if (Store.pingOnline) Store.pingOnline().catch(() => {});
       if (Store.refreshChatMeta) Store.refreshChatMeta().catch(() => {});
+      if (Store.refreshDmUnreadCount) Store.refreshDmUnreadCount().catch(() => {});
     }, 60000);
   }
 
@@ -456,11 +466,61 @@
     ui.duelTheoryText = '';
   }
 
+  function stopDmPolling() {
+    if (ui.dmPollId) { clearInterval(ui.dmPollId); ui.dmPollId = null; }
+  }
+
+  function startDmPolling() {
+    stopDmPolling();
+    ui.dmPollId = setInterval(() => {
+      if (currentView !== 'dm' || document.visibilityState !== 'visible' || !Store.isAuthenticated()) return;
+      if (ui.dmPeerId && Store.refreshDmMessages) {
+        Store.refreshDmMessages(ui.dmPeerId, true).then(() => { if (currentView === 'dm') updateDmMessagesDom(false); }).catch(() => {});
+      }
+      if (Store.refreshDmThreads) Store.refreshDmThreads(true).catch(() => {});
+    }, 6000);
+  }
+
+  function updateDmBadge() {
+    const b = $('#badgeDmUnread');
+    if (!b || !Store.getDmUnreadCount) return;
+    const n = Store.isAuthenticated() ? (Store.getDmUnreadCount() || 0) : 0;
+    b.hidden = n <= 0;
+    b.textContent = String(n);
+  }
+
+  function closePublicProfileModal() {
+    ui.pubProfileOpen = false;
+    const m = $('#publicProfileModal');
+    if (m) { m.hidden = true; m.innerHTML = ''; }
+  }
+
+  function openDmWithUser(userId) {
+    if (!userId) return;
+    const me = Store.getUser();
+    if (me && me.id === userId) { navigate('profile'); return; }
+    ui.dmPeerId = userId;
+    ui.dmDraft = '';
+    closePublicProfileModal();
+    navigate('dm');
+  }
+
+  function userLinkAttr(userId) {
+    return userId ? `data-open-profile="${esc(userId)}"` : '';
+  }
+
   function resetEphemeralUserState() {
     stopExamTimer();
     stopChatPolling();
     stopOnlineHeartbeat();
     stopDuelsTimers();
+    stopDmPolling();
+    closePublicProfileModal();
+    ui.dmPeerId = null;
+    ui.dmSearch = '';
+    ui.dmDraft = '';
+    ui.adminDmPair = null;
+    ui.adminDmSearch = '';
     ui.activeDuel = null;
     resetDuelArenaState();
     ui.duelsTab = 'lobby';
@@ -643,6 +703,7 @@
     updateFeedbackBadges();
     updateChatUnreadBadge();
     updateDuelsBadge();
+    updateDmBadge();
   }
 
   function stopExamTimer() {
@@ -725,6 +786,7 @@
     if (window.VoiceDictation) VoiceDictation.stop();
     if (view !== 'chat') stopChatPolling();
     if (view !== 'duels') stopDuelsTimers();
+    if (view !== 'dm') stopDmPolling();
     currentView = view;
     $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === view));
     $('#pageTitle').textContent = VIEW_META[view].title;
@@ -741,6 +803,22 @@
           .then(() => { if (currentView === 'admin') render(); })
           .catch(() => {});
       }
+      if (Store.adminRefreshDmThreads) {
+        Store.adminRefreshDmThreads()
+          .then(() => { if (currentView === 'admin') render(); })
+          .catch(() => {});
+      }
+    }
+    if (view === 'dm' && Store.refreshDmThreads) {
+      startDmPolling();
+      Promise.all([
+        Store.refreshDmThreads(false).catch(() => {}),
+        Store.refreshDirectoryUsers ? Store.refreshDirectoryUsers().catch(() => {}) : Promise.resolve(),
+        ui.dmPeerId && Store.refreshDmMessages ? Store.refreshDmMessages(ui.dmPeerId, false).catch(() => {}) : Promise.resolve()
+      ]).then(() => {
+        updateDmBadge();
+        if (currentView === 'dm') render();
+      });
     }
     if (view === 'leaderboard' && Store.refreshLeaderboard) {
       Store.refreshLeaderboard()
@@ -886,6 +964,8 @@
         : `Добро пожаловать, ${res.user.displayName}!`, res.pendingSync ? 4200 : 2600);
       render();
       if (Store.refreshDailyChallenge) Store.refreshDailyChallenge().catch(() => {});
+      if (Store.refreshDmUnreadCount) Store.refreshDmUnreadCount().catch(() => {});
+      if (Store.refreshDuelsOverview) Store.refreshDuelsOverview(true).catch(() => {});
     };
   }
 
@@ -909,6 +989,7 @@
     else if (currentView === 'leaderboard') renderLeaderboard(root);
     else if (currentView === 'duels') renderDuels(root);
     else if (currentView === 'chat') renderChat(root);
+    else if (currentView === 'dm') renderDm(root);
     else if (currentView === 'reviews') renderReviews(root);
     else if (currentView === 'exam') renderExam(root);
     else if (currentView === 'profile') renderProfile(root);
@@ -1052,8 +1133,11 @@
                 <div class="daily-top-row ${dr.isMe ? 'is-me' : ''}">
                   <div class="row-wrap" style="gap:8px">
                     <span class="mono" style="min-width:22px"><b>${dr.rank === 1 ? '🥇' : dr.rank === 2 ? '🥈' : dr.rank === 3 ? '🥉' : '#' + dr.rank}</b></span>
-                    ${renderAvatarHtml(safeDisplayName(dr.displayName), dr.avatarUrl, '')}
-                    <span><b>${esc(safeDisplayName(dr.displayName))}</b>${dr.isMe ? ' <span class="chip blue">Вы</span>' : ''}</span>
+                    <button type="button" class="user-link-btn" ${userLinkAttr(dr.userId)}>
+                      ${renderAvatarHtml(safeDisplayName(dr.displayName), dr.avatarUrl, '')}
+                      <span class="user-link-name"><b>${esc(safeDisplayName(dr.displayName))}</b></span>
+                    </button>
+                    ${dr.isMe ? '<span class="chip blue">Вы</span>' : ''}
                   </div>
                   <div class="row-wrap" style="gap:8px">
                     <span class="text-sm text-soft">Суть ${dr.openPct}% · Блиц ${dr.blitzOk ? '✓' : '×'}</span>
@@ -3572,10 +3656,12 @@
                 <div class="lb-podium-card place-${p.rank} ${p.isMe ? 'is-me' : ''}">
                   ${p.rank === 1 ? `<div class="lb-podium-crown">${crownIconSvg('lg')}</div>` : ''}
                   <div class="lb-avatar-wrap">
-                    ${renderAvatarHtml(name, p.avatarUrl, `lg ${avCls}`)}
+                    <button type="button" class="user-link-btn" ${userLinkAttr(p.userId)} title="Открыть профиль">
+                      ${renderAvatarHtml(name, p.avatarUrl, `lg ${avCls}`)}
+                    </button>
                   </div>
                   <span class="lb-rank-cell rank-${p.rank}">${p.rank === 1 ? '1 место' : p.rank === 2 ? '2 место' : '3 место'}</span>
-                  <div class="lb-podium-name" title="${esc(name)}">${esc(name)}${p.isMe ? ' <span class="chip blue">Вы</span>' : ''}</div>
+                  <div class="lb-podium-name" title="${esc(name)}"><button type="button" class="user-link-btn" ${userLinkAttr(p.userId)}><strong>${esc(name)}</strong></button>${p.isMe ? ' <span class="chip blue">Вы</span>' : ''}</div>
                   <div class="lb-podium-score">${p.overall}%</div>
                   <div class="lb-podium-meta">Темы ${p.covered}/${totalTheory} · Подсети ${p.practicalSolved}/${totalPractical} · CLI ${p.cliSolved}/${totalCli}</div>
                 </div>
@@ -3623,8 +3709,10 @@
                       </td>
                       <td>
                         <div class="lb-user-cell">
-                          ${renderAvatarHtml(name, r.avatarUrl, avCls)}
-                          <b>${esc(name)}</b>
+                          <button type="button" class="user-link-btn" ${userLinkAttr(r.userId)} title="Открыть профиль">
+                            ${renderAvatarHtml(name, r.avatarUrl, avCls)}
+                            <b>${esc(name)}</b>
+                          </button>
                           ${(() => {
                             const b = [];
                             if (r.overall >= 100) b.push('<span title="Абсолют 100%">💯</span>');
@@ -3821,7 +3909,7 @@
       <div class="duel-player-box ${label === 'Соперник' ? 'right' : ''} ${isWinner ? 'winner' : ''}">
         ${renderAvatarHtml(safeDisplayName(side.name), side.avatarUrl, isWinner ? 'gold' : '')}
         <div class="duel-player-info">
-          <strong>${isWinner ? '👑 ' : ''}${esc(safeDisplayName(side.name))}${side.isMe ? ' <span class="chip blue">Вы</span>' : ''}</strong>
+          <button type="button" class="user-link-btn" ${userLinkAttr(side.userId)}><strong>${isWinner ? '👑 ' : ''}${esc(safeDisplayName(side.name))}</strong></button>${side.isMe ? ' <span class="chip blue">Вы</span>' : ''}
           <div class="text-sm text-soft">${tier.icon} ${side.rating} Elo ${deltaHtml ? '· ' + deltaHtml : ''}</div>
           <div class="text-sm" style="margin-top:2px"><b>${esc(stText)}</b></div>
           ${(reveal && side.summary) ? `<div class="text-sm text-soft">${esc(side.summary)}</div>` : ''}
@@ -4294,10 +4382,12 @@
                 return `
                   <div class="duel-lobby-card">
                     <div class="row-wrap" style="gap:10px">
-                      ${renderAvatarHtml(safeDisplayName(d.challenger.name), d.challenger.avatarUrl, '')}
+                      <button type="button" class="user-link-btn" ${userLinkAttr(d.challenger.userId)} title="Открыть профиль">
+                        ${renderAvatarHtml(safeDisplayName(d.challenger.name), d.challenger.avatarUrl, '')}
+                      </button>
                       <div>
                         <div class="row-wrap" style="gap:6px">
-                          <b>${esc(safeDisplayName(d.challenger.name))}</b>
+                          <button type="button" class="user-link-btn" ${userLinkAttr(d.challenger.userId)}><b>${esc(safeDisplayName(d.challenger.name))}</b></button>
                           <span class="text-sm text-soft">${ct.icon} ${d.challenger.rating} Elo</span>
                           <span class="chip blue">${m.icon} ${esc(m.label)}</span>
                         </div>
@@ -4356,7 +4446,7 @@
                     return `
                       <tr class="${isFirst ? 'lb-row-first' : ''} ${r.isMe ? 'lb-row-me' : ''}">
                         <td><span class="lb-rank-cell ${isFirst ? 'rank-1' : ''}">${isFirst ? crownIconSvg('sm') : ''}<span>#${r.rank}</span></span></td>
-                        <td><div class="lb-user-cell">${renderAvatarHtml(safeDisplayName(r.displayName), r.avatarUrl, isFirst ? 'gold' : '')}<b>${esc(safeDisplayName(r.displayName))}</b>${r.isMe ? '<span class="chip blue">Вы</span>' : ''}</div></td>
+                        <td><div class="lb-user-cell"><button type="button" class="user-link-btn" ${userLinkAttr(r.userId)}>${renderAvatarHtml(safeDisplayName(r.displayName), r.avatarUrl, isFirst ? 'gold' : '')}<b>${esc(safeDisplayName(r.displayName))}</b></button>${r.isMe ? '<span class="chip blue">Вы</span>' : ''}</div></td>
                         <td><span class="chip" style="color:${rt.color}">${rt.icon} ${esc(rt.label)}</span></td>
                         <td class="mono"><b>${r.rating}</b></td>
                         <td class="mono">${r.wins} / ${r.losses} / ${r.draws}</td>
@@ -4485,7 +4575,7 @@
           ${renderAvatarHtml(name, m.authorAvatar, m.authorIsAdmin ? 'admin' : '')}
           <div class="chat-bubble">
             <div class="chat-bubble-meta">
-              <strong>${esc(name)}</strong>
+              <button type="button" class="user-link-btn" ${userLinkAttr(m.authorId)} title="Открыть профиль"><strong>${esc(name)}</strong></button>
               ${m.authorIsAdmin ? '<span class="chip amber" style="padding:1px 6px;font-size:10px">Админ</span>' : ''}
               ${m.isPinned ? '<span title="Закреплено">📌</span>' : ''}
               <span>${esc(fmtDate(m.createdAt))}</span>
@@ -4625,6 +4715,345 @@
   }
 
   // =========================================================
+  // 9c-2. DIRECT MESSAGES & PUBLIC PROFILE MODAL
+  // =========================================================
+  function computeProfileBadgesFromPublic(p) {
+    return [
+      { icon: '🎯', title: 'Первый ответ', unlocked: p.openAttempts >= 1 },
+      { icon: '📚', title: 'Знаток теории', unlocked: p.covered >= 22 },
+      { icon: '🧮', title: 'Мастер подсетей', unlocked: p.practicalSolved >= 6 },
+      { icon: '🧩', title: 'Вне программы', unlocked: p.customSolved >= 8 },
+      { icon: '⚡', title: 'Блиц-молния', unlocked: p.blitzCount >= 5 },
+      { icon: '💻', title: 'Админ Cisco IOS', unlocked: p.cliSolved >= 7 },
+      { icon: '🕵️', title: 'Охотник на баги', unlocked: p.bugsSolved >= 5 },
+      { icon: '💯', title: 'Абсолют 100%', unlocked: p.overall >= 100 },
+      { icon: '👑', title: 'Корона лидера', unlocked: p.lbRank === 1 && p.overall > 0 }
+    ].filter(b => b.unlocked);
+  }
+
+  async function openPublicProfileModal(userId) {
+    if (!userId || !Store.fetchPublicProfile) return;
+    const modal = $('#publicProfileModal');
+    if (!modal) return;
+    ui.pubProfileOpen = true;
+    modal.hidden = false;
+    modal.innerHTML = `
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="Профиль участника">
+        <div class="modal-head">
+          <strong>Профиль участника</strong>
+          <button type="button" class="icon-btn" id="pubProfCloseBtn" aria-label="Закрыть">✕</button>
+        </div>
+        <div class="modal-body" id="pubProfBody">
+          <div class="empty-state">Загрузка профиля…</div>
+        </div>
+      </div>
+    `;
+    modal.onclick = e => { if (e.target === modal) closePublicProfileModal(); };
+    $('#pubProfCloseBtn').onclick = closePublicProfileModal;
+
+    const res = await Store.fetchPublicProfile(userId);
+    if (!ui.pubProfileOpen) return;
+    const body = $('#pubProfBody');
+    if (!body) return;
+    if (!res.ok || !res.profile) {
+      body.innerHTML = `<div class="result-box bad">${esc(res.error || 'Не удалось загрузить профиль.')}</div>`;
+      return;
+    }
+
+    const p = res.profile;
+    const name = safeDisplayName(p.displayName);
+    const tier = Store.getDuelRankTier ? Store.getDuelRankTier(p.duels.rating) : { icon: '🥈', label: 'Серебро', color: '#64748b' };
+    const badges = computeProfileBadgesFromPublic(p);
+    const dTotal = p.duels.wins + p.duels.losses + p.duels.draws;
+
+    body.innerHTML = `
+      <div class="stack-16">
+        <div class="pub-profile-hero">
+          <div class="pub-profile-id">
+            <div class="dm-avatar-wrap">
+              ${renderAvatarHtml(name, p.avatarUrl, `lg ${p.isAdmin ? 'admin' : ''}`)}
+              ${p.isOnline ? '<span class="dm-online-dot" title="Онлайн"></span>' : ''}
+            </div>
+            <div>
+              <div class="row-wrap" style="gap:6px">
+                <h3>${esc(name)}</h3>
+                ${p.isAdmin ? '<span class="chip amber">Админ</span>' : ''}
+                ${p.isMe ? '<span class="chip blue">Вы</span>' : ''}
+                ${p.isOnline ? '<span class="chip green">Онлайн</span>' : ''}
+              </div>
+              <div class="text-sm text-soft">
+                На сайте с ${esc(fmtDate(p.createdAt))}${p.lbRank ? ` · #${p.lbRank} в общем рейтинге` : ''}
+              </div>
+            </div>
+          </div>
+          <div class="row-wrap" style="gap:8px">
+            ${p.isMe ? `
+              <button type="button" class="btn btn-primary btn-sm" id="pubProfOpenMine">Мой профиль</button>
+            ` : `
+              <button type="button" class="btn btn-primary btn-sm" id="pubProfSendDm">✉️ Написать в ЛС</button>
+              <button type="button" class="btn btn-sm" id="pubProfChallenge">⚔️ Вызов в дуэль</button>
+            `}
+          </div>
+        </div>
+
+        <div class="pub-stat-grid">
+          <div class="pub-stat-box"><strong>${p.overall}%</strong><span>Готовность</span></div>
+          <div class="pub-stat-box"><strong>${p.covered}/22</strong><span>Билеты</span></div>
+          <div class="pub-stat-box"><strong>${p.practicalSolved}/6</strong><span>Задачи PDF</span></div>
+          <div class="pub-stat-box"><strong>${p.cliSolved}/7</strong><span>CLI-лабы</span></div>
+          <div class="pub-stat-box"><strong>${p.bugsSolved}/10</strong><span>Баги Cisco</span></div>
+          <div class="pub-stat-box"><strong>${p.fcKnown}/49</strong><span>Карточки</span></div>
+          <div class="pub-stat-box"><strong>${p.examsCount}${p.bestExamPct !== null ? ` (${p.bestExamPct}%)` : ''}</strong><span>Билеты 2+1</span></div>
+          <div class="pub-stat-box"><strong>${p.blitzCount}</strong><span>Блиц IP/CIDR</span></div>
+        </div>
+
+        <div class="card" style="padding:12px 14px; background:var(--surface-2)">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div>
+              <strong>${tier.icon} Дуэльный рейтинг: <span class="mono" style="color:${tier.color}">${p.duels.rating} Elo</span></strong>
+              <div class="text-sm text-soft">${esc(tier.label)} · Побед: ${p.duels.wins} · Пораж.: ${p.duels.losses} · Ничьих: ${p.duels.draws}${dTotal ? ` · Серия: ${p.duels.streak} · Пик: ${p.duels.peakRating}` : ''}</div>
+            </div>
+            <span class="chip">Отзывов: ${p.reviewsCount}</span>
+          </div>
+        </div>
+
+        ${badges.length ? `
+          <div>
+            <div class="text-sm text-soft mb-8"><b>Полученные значки (${badges.length}/9):</b></div>
+            <div class="pub-ach-row">
+              ${badges.map(b => `<span class="pub-ach-chip">${b.icon} ${esc(b.title)}</span>`).join('')}
+            </div>
+          </div>
+        ` : ''}
+
+        <div>
+          <div class="text-sm text-soft mb-8"><b>Карта знаний Q1–Q21, Q23 (без личных конспектов):</b></div>
+          <div class="heatmap compact">
+            ${(p.topics || []).map(t => `<div class="heat-tile state-${esc(t.status || 'none')}" title="Q${t.id}: ${t.pct !== null && t.pct !== undefined ? t.pct + '%' : 'не начато'}"><span class="ht-id">Q${t.id}</span><span class="ht-val">${t.pct !== null && t.pct !== undefined ? t.pct + '%' : '—'}</span></div>`).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+
+    if ($('#pubProfOpenMine')) $('#pubProfOpenMine').onclick = () => { closePublicProfileModal(); navigate('profile'); };
+    if ($('#pubProfSendDm')) $('#pubProfSendDm').onclick = () => openDmWithUser(p.userId);
+    if ($('#pubProfChallenge')) $('#pubProfChallenge').onclick = async () => {
+      const b = $('#pubProfChallenge');
+      b.disabled = true; b.textContent = 'Создаём…';
+      const dr = await Store.createDuel('mix', true);
+      if (!dr.ok) { b.disabled = false; b.textContent = '⚔️ Вызов в дуэль'; toast(dr.error, 4500); return; }
+      const code = dr.duel.roomCode;
+      await Store.sendDm(p.userId, `⚔️ Вызываю тебя на дуэль! Код приватной комнаты: ${code} (раздел «Дуэли» → «Войти по коду»).`);
+      ui.activeDuel = dr.duel;
+      resetDuelArenaState();
+      closePublicProfileModal();
+      toast(`Приглашение отправлено в ЛС! Код: ${code}`);
+      navigate('duels');
+    };
+  }
+
+  function renderDmMessagesInnerHtml(peerId) {
+    const msgs = Store.getDmMessages ? Store.getDmMessages(peerId) : [];
+    const loading = Store.isDmLoading ? Store.isDmLoading() : false;
+    const isAdminFlag = Store.isAdmin();
+    if (!msgs.length) {
+      if (loading) return '<div class="dm-empty">Загрузка сообщений…</div>';
+      return '<div class="dm-empty">Пока нет сообщений — напишите первым!</div>';
+    }
+    return msgs.map(m => {
+      const canDel = m.isMine || isAdminFlag;
+      return `
+        <div class="chat-msg ${m.isMine ? 'mine' : ''}">
+          <button type="button" class="user-link-btn" ${userLinkAttr(m.senderId)} title="Открыть профиль" style="align-self:flex-start">
+            ${renderAvatarHtml(safeDisplayName(m.senderName), m.senderAvatar, m.senderIsAdmin ? 'admin' : '')}
+          </button>
+          <div class="chat-bubble">
+            <div class="chat-bubble-meta">
+              <strong>${esc(safeDisplayName(m.senderName))}</strong>
+              <span>${esc(fmtDate(m.createdAt))}${m.isMine ? `<span class="dm-read-mark" title="${m.readAt ? 'Прочитано' : 'Отправлено'}">${m.readAt ? '✓✓' : '✓'}</span>` : ''}</span>
+              ${canDel ? `<button type="button" class="chat-del-btn" data-dm-del="${esc(m.id)}" title="Удалить сообщение" aria-label="Удалить">✕</button>` : ''}
+            </div>
+            <div class="chat-bubble-text">${esc(m.message)}</div>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function updateDmMessagesDom(forceScrollBottom = false) {
+    const box = $('#dmMessagesBox');
+    if (!box || !ui.dmPeerId) return;
+    const wasNearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 80;
+    box.innerHTML = renderDmMessagesInnerHtml(ui.dmPeerId);
+    $$('[data-dm-del]', box).forEach(btn => btn.onclick = async () => {
+      const id = btn.dataset.dmDel;
+      if (!confirm('Удалить это сообщение?')) return;
+      const res = await Store.deleteDm(id, ui.dmPeerId);
+      if (!res.ok) toast(res.error, 4500);
+      else updateDmMessagesDom(false);
+    });
+    if (forceScrollBottom || wasNearBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function renderDm(root) {
+    const threads = Store.getDmThreads ? Store.getDmThreads() : [];
+    const dirUsers = (Store.getDirectoryUsers ? Store.getDirectoryUsers() : []).filter(u => !u.isMe);
+    const q = ui.dmSearch.trim().toLowerCase();
+    const err = Store.getDmError ? Store.getDmError() : '';
+
+    const threadPeerIds = new Set(threads.map(t => t.peerId));
+    const filteredThreads = threads.filter(t => !q || t.peerName.toLowerCase().includes(q));
+    const otherUsers = dirUsers.filter(u => !threadPeerIds.has(u.userId) && (!q || u.displayName.toLowerCase().includes(q)));
+
+    const activeThread = ui.dmPeerId ? threads.find(t => t.peerId === ui.dmPeerId) : null;
+    const activeDir = ui.dmPeerId ? dirUsers.find(u => u.userId === ui.dmPeerId) : null;
+    const peerName = activeThread ? activeThread.peerName : (activeDir ? activeDir.displayName : 'Участник');
+    const peerAvatar = activeThread ? activeThread.peerAvatar : (activeDir ? activeDir.avatarUrl : null);
+    const peerOnline = activeThread ? activeThread.peerOnline : (activeDir ? activeDir.isOnline : false);
+    const peerIsAdmin = activeThread ? activeThread.peerIsAdmin : (activeDir ? activeDir.isAdmin : false);
+
+    root.innerHTML = `
+      <div class="card dm-layout ${ui.dmPeerId ? 'has-active-peer' : ''}">
+        <div class="dm-sidebar">
+          <div class="dm-sidebar-head">
+            <div class="row-wrap" style="justify-content:space-between">
+              <strong>Диалоги (${threads.length})</strong>
+              <button type="button" class="btn btn-sm" id="dmRefreshAllBtn" style="padding:4px 8px">↻</button>
+            </div>
+            <input type="search" id="dmSearchInp" class="input" placeholder="Найти участника…" value="${esc(ui.dmSearch)}" style="padding:7px 10px" />
+          </div>
+          <div class="dm-thread-list">
+            ${filteredThreads.map(t => `
+              <button type="button" class="dm-thread-item ${ui.dmPeerId === t.peerId ? 'active' : ''}" data-dm-peer="${esc(t.peerId)}">
+                <div class="dm-avatar-wrap">
+                  ${renderAvatarHtml(safeDisplayName(t.peerName), t.peerAvatar, t.peerIsAdmin ? 'admin' : '')}
+                  ${t.peerOnline ? '<span class="dm-online-dot"></span>' : ''}
+                </div>
+                <div class="dm-thread-body">
+                  <div class="dm-thread-top">
+                    <strong>${esc(safeDisplayName(t.peerName))}</strong>
+                    <span class="text-sm text-soft">${t.lastAt ? new Date(t.lastAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : ''}</span>
+                  </div>
+                  <div class="dm-thread-preview">${t.lastFromMe ? 'Вы: ' : ''}${esc(t.lastMessage)}</div>
+                </div>
+                ${t.unreadCount > 0 ? `<span class="dm-thread-unread">${t.unreadCount}</span>` : ''}
+              </button>
+            `).join('')}
+            ${otherUsers.length ? `
+              <div class="text-sm text-soft" style="padding:8px 8px 2px; font-weight:700">Все участники (${otherUsers.length})</div>
+              ${otherUsers.map(u => `
+                <button type="button" class="dm-thread-item ${ui.dmPeerId === u.userId ? 'active' : ''}" data-dm-peer="${esc(u.userId)}">
+                  <div class="dm-avatar-wrap">
+                    ${renderAvatarHtml(safeDisplayName(u.displayName), u.avatarUrl, u.isAdmin ? 'admin' : '')}
+                    ${u.isOnline ? '<span class="dm-online-dot"></span>' : ''}
+                  </div>
+                  <div class="dm-thread-body">
+                    <div class="dm-thread-top"><strong>${esc(safeDisplayName(u.displayName))}</strong>${u.isAdmin ? '<span class="chip amber" style="font-size:10px;padding:1px 5px">Админ</span>' : ''}</div>
+                    <div class="dm-thread-preview">${u.isOnline ? 'Онлайн — написать' : 'Начать диалог'}</div>
+                  </div>
+                </button>
+              `).join('')}
+            ` : ''}
+            ${!filteredThreads.length && !otherUsers.length ? '<div class="empty-state" style="padding:18px">Никого не найдено.</div>' : ''}
+          </div>
+        </div>
+
+        <div class="dm-main">
+          ${ui.dmPeerId ? `
+            <div class="dm-head">
+              <div class="row-wrap" style="gap:8px; min-width:0">
+                <button type="button" class="btn btn-sm dm-back-btn" id="dmBackBtn">←</button>
+                <button type="button" class="user-link-btn" ${userLinkAttr(ui.dmPeerId)} title="Открыть профиль">
+                  <div class="dm-avatar-wrap">
+                    ${renderAvatarHtml(safeDisplayName(peerName), peerAvatar, peerIsAdmin ? 'admin' : '')}
+                    ${peerOnline ? '<span class="dm-online-dot"></span>' : ''}
+                  </div>
+                  <div style="min-width:0">
+                    <strong style="display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(safeDisplayName(peerName))}</strong>
+                    <span class="text-sm text-soft">${peerOnline ? 'Онлайн' : 'Открыть профиль'}</span>
+                  </div>
+                </button>
+              </div>
+              <button type="button" class="btn btn-sm" id="dmOpenProfileBtn">Профиль</button>
+            </div>
+            <div class="dm-policy-note">ℹ️ Личная переписка может просматриваться администратором для модерации.</div>
+            ${err ? `<div class="result-box bad" style="margin:8px 12px 0">${esc(err)}</div>` : ''}
+            <div class="dm-messages" id="dmMessagesBox">${renderDmMessagesInnerHtml(ui.dmPeerId)}</div>
+            <form class="chat-composer" id="dmForm">
+              <div class="chat-composer-row">
+                <textarea id="dmInput" class="textarea" maxlength="1000" placeholder="Напишите личное сообщение…">${esc(ui.dmDraft)}</textarea>
+                <button type="submit" class="btn btn-primary" id="dmSendBtn">Отправить</button>
+              </div>
+            </form>
+          ` : `
+            <div class="dm-empty">
+              <div style="font-size:34px; margin-bottom:8px">✉️</div>
+              <strong>Выберите диалог или участника слева</strong>
+              <div class="text-sm mt-8">Можно писать любому ученику, а также просматривать профили и вызывать на дуэль.</div>
+            </div>
+          `}
+        </div>
+      </div>
+    `;
+
+    $('#dmRefreshAllBtn').onclick = () => {
+      Promise.all([
+        Store.refreshDmThreads(false).catch(() => {}),
+        Store.refreshDirectoryUsers ? Store.refreshDirectoryUsers().catch(() => {}) : Promise.resolve(),
+        ui.dmPeerId ? Store.refreshDmMessages(ui.dmPeerId, false).catch(() => {}) : Promise.resolve()
+      ]).then(() => { if (currentView === 'dm') render(); });
+    };
+    $('#dmSearchInp').oninput = e => {
+      ui.dmSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      render();
+      const inp = $('#dmSearchInp');
+      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+    };
+    $$('[data-dm-peer]', root).forEach(btn => btn.onclick = async () => {
+      ui.dmPeerId = btn.dataset.dmPeer;
+      ui.dmDraft = '';
+      render();
+      try {
+        await Store.refreshDmMessages(ui.dmPeerId, false);
+        updateDmBadge();
+      } catch (e) {
+        toast(e && e.message ? e.message : 'Ошибка загрузки переписки', 4000);
+      }
+      if (currentView === 'dm') updateDmMessagesDom(true);
+    });
+
+    if (ui.dmPeerId) {
+      updateDmMessagesDom(true);
+      if ($('#dmBackBtn')) $('#dmBackBtn').onclick = () => { ui.dmPeerId = null; render(); };
+      if ($('#dmOpenProfileBtn')) $('#dmOpenProfileBtn').onclick = () => openPublicProfileModal(ui.dmPeerId);
+      const inp = $('#dmInput');
+      if (inp) {
+        inp.oninput = () => { ui.dmDraft = inp.value; };
+        inp.onkeydown = e => {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            $('#dmForm').requestSubmit();
+          }
+        };
+      }
+      $('#dmForm').onsubmit = async e => {
+        e.preventDefault();
+        const text = inp.value.trim();
+        if (!text) return;
+        const b = $('#dmSendBtn');
+        if (b) { b.disabled = true; b.textContent = '…'; }
+        const res = await Store.sendDm(ui.dmPeerId, text);
+        if (b) { b.disabled = false; b.textContent = 'Отправить'; }
+        if (!res.ok) { toast(res.error, 4500); return; }
+        ui.dmDraft = '';
+        inp.value = '';
+        updateDmMessagesDom(true);
+      };
+    }
+  }
+
+  // =========================================================
   // 9d. PUBLIC REVIEWS
   // =========================================================
   function starsText(n) {
@@ -4654,10 +5083,12 @@
             <div class="review-card">
               <div class="review-head">
                 <div class="review-author">
-                  ${renderAvatarHtml(name, r.authorAvatar, r.authorIsAdmin ? 'admin' : '')}
+                  <button type="button" class="user-link-btn" ${userLinkAttr(r.authorId)} title="Открыть профиль">
+                    ${renderAvatarHtml(name, r.authorAvatar, r.authorIsAdmin ? 'admin' : '')}
+                  </button>
                   <div>
                     <div class="row-wrap" style="gap:6px">
-                      <b>${esc(name)}</b>
+                      <button type="button" class="user-link-btn" ${userLinkAttr(r.authorId)}><b>${esc(name)}</b></button>
                       ${r.isMine ? '<span class="chip blue">Вы</span>' : ''}
                       ${r.authorIsAdmin ? '<span class="chip amber">Админ</span>' : ''}
                     </div>
@@ -5099,6 +5530,66 @@
           ` : `<div class="empty-state">${fbLoading ? 'Загрузка обращений…' : (fbAll.length ? 'В этой вкладке пока нет обращений.' : 'Обращений пока нет.')}</div>`}
         </div>
 
+        ${(() => {
+          const admDmThreads = Store.adminGetDmThreads ? Store.adminGetDmThreads() : [];
+          const admDmErr = Store.getAdminDmError ? Store.getAdminDmError() : '';
+          const admDmLoading = Store.isAdminDmLoading ? Store.isAdminDmLoading() : false;
+          const dq = (ui.adminDmSearch || '').trim().toLowerCase();
+          const filteredDm = admDmThreads.filter(t => !dq || t.userAName.toLowerCase().includes(dq) || t.userBName.toLowerCase().includes(dq) || t.lastMessage.toLowerCase().includes(dq));
+          const sel = ui.adminDmPair;
+          const selMsgs = sel && Store.adminGetDmMessages ? Store.adminGetDmMessages(sel.userAId, sel.userBId) : [];
+          return `
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Личные переписки пользователей (${admDmThreads.length})</h3>
+                  <p class="card-subtitle">Режим модерации только для чтения — чужой статус «прочитано» не сбрасывается</p>
+                </div>
+                <button type="button" class="btn btn-sm" id="admDmRefreshBtn" ${admDmLoading ? 'disabled' : ''}>${admDmLoading ? 'Обновляем…' : 'Обновить переписки'}</button>
+              </div>
+              <div class="row-wrap mb-12">
+                <input id="admDmSearchInp" class="input" type="search" placeholder="Поиск по участнику или тексту…" value="${esc(ui.adminDmSearch || '')}" style="max-width:320px" />
+              </div>
+              ${admDmErr ? `<div class="result-box bad mb-12">${esc(admDmErr)}</div>` : ''}
+              <div class="admin-dm-grid">
+                <div class="admin-dm-threads">
+                  ${filteredDm.length ? filteredDm.map(t => {
+                    const isAct = sel && Store.dmPairKey(sel.userAId, sel.userBId) === Store.dmPairKey(t.userAId, t.userBId);
+                    return `
+                      <button type="button" class="admin-dm-pair ${isAct ? 'active' : ''}" data-adm-dm-pair="${esc(t.userAId)}|${esc(t.userBId)}" data-adm-dm-names="${esc(t.userAName)}|${esc(t.userBName)}">
+                        <div class="row-wrap" style="justify-content:space-between; gap:6px">
+                          <strong style="font-size:13px">${esc(t.userAName)} ↔ ${esc(t.userBName)}</strong>
+                          <span class="chip blue" style="font-size:10.5px; padding:1px 6px">${t.msgCount}</span>
+                        </div>
+                        <div class="text-sm text-soft" style="margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap">${esc(t.lastMessage)}</div>
+                      </button>
+                    `;
+                  }).join('') : `<div class="empty-state" style="padding:18px">${admDmLoading ? 'Загрузка…' : 'Личных переписок пока нет.'}</div>`}
+                </div>
+                <div class="admin-dm-viewer">
+                  ${sel ? `
+                    <div class="admin-dm-viewer-head">
+                      <strong>${esc(sel.userAName)} ↔ ${esc(sel.userBName)} (${selMsgs.length})</strong>
+                      <button type="button" class="btn btn-sm" id="admDmReloadPairBtn" style="padding:3px 8px">↻</button>
+                    </div>
+                    <div class="admin-dm-viewer-msgs">
+                      ${selMsgs.length ? selMsgs.map(m => `
+                        <div class="admin-dm-msg">
+                          <div class="admin-dm-msg-meta">
+                            <span><b>${esc(m.senderName)}</b> → ${esc(m.recipientName)}</span>
+                            <span>${esc(fmtDate(m.createdAt))}</span>
+                          </div>
+                          <div>${esc(m.message)}</div>
+                        </div>
+                      `).join('') : '<div class="empty-state" style="padding:16px">Загрузка сообщений…</div>'}
+                    </div>
+                  ` : '<div class="empty-state" style="margin:auto; padding:24px">Выберите диалог слева, чтобы прочитать переписку.</div>'}
+                </div>
+              </div>
+            </div>
+          `;
+        })()}
+
         <div class="card">
           <h3 class="card-title mb-12">Создать нового пользователя</h3>
           <form id="admCreateForm" class="row-wrap" style="align-items:flex-end">
@@ -5213,6 +5704,45 @@
         if (currentView === 'admin') render();
       };
     }
+    if ($('#admDmRefreshBtn')) {
+      $('#admDmRefreshBtn').onclick = async () => {
+        try {
+          await Store.adminRefreshDmThreads();
+          toast('Переписки обновлены');
+        } catch (err) {
+          toast(err && err.message ? err.message : 'Ошибка обновления', 4500);
+        }
+        if (currentView === 'admin') render();
+      };
+    }
+    if ($('#admDmSearchInp')) {
+      $('#admDmSearchInp').oninput = e => {
+        ui.adminDmSearch = e.target.value;
+        const pos = e.target.selectionStart;
+        render();
+        const inp = $('#admDmSearchInp');
+        if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+      };
+    }
+    $$('[data-adm-dm-pair]', root).forEach(b => b.onclick = async () => {
+      const [userAId, userBId] = b.dataset.admDmPair.split('|');
+      const [userAName, userBName] = (b.dataset.admDmNames || '|').split('|');
+      ui.adminDmPair = { userAId, userBId, userAName, userBName };
+      render();
+      try {
+        await Store.adminRefreshDmMessages(userAId, userBId);
+      } catch (e) {
+        toast(e && e.message ? e.message : 'Ошибка загрузки', 4000);
+      }
+      if (currentView === 'admin') render();
+    });
+    if ($('#admDmReloadPairBtn') && ui.adminDmPair) {
+      $('#admDmReloadPairBtn').onclick = () => {
+        Store.adminRefreshDmMessages(ui.adminDmPair.userAId, ui.adminDmPair.userBId)
+          .then(() => { if (currentView === 'admin') render(); })
+          .catch(e => toast(e.message || 'Ошибка', 4000));
+      };
+    }
     $$('[data-fb-filter]', root).forEach(b => b.onclick = () => {
       ui.fbFilter = b.dataset.fbFilter;
       render();
@@ -5310,6 +5840,16 @@
         if (currentView === 'duels' && !ui.duelPlaying) render();
       });
     }
+    if (Store.onDmChange) {
+      Store.onDmChange(() => {
+        updateDmBadge();
+      });
+    }
+    if (Store.onAdminDmChange) {
+      Store.onAdminDmChange(() => {
+        if (currentView === 'admin' && Store.isAdmin()) render();
+      });
+    }
     if (Store.onFeedbackChange) {
       Store.onFeedbackChange(() => {
         updateFeedbackBadges();
@@ -5383,8 +5923,20 @@
       e.target.value = '';
     };
 
+    // Global delegated click for any public profile trigger across the app
+    document.addEventListener('click', e => {
+      const btn = e.target && e.target.closest ? e.target.closest('[data-open-profile]') : null;
+      if (!btn || !Store.isAuthenticated()) return;
+      const uid = btn.dataset.openProfile;
+      if (uid) openPublicProfileModal(uid);
+    });
+
     // Keyboard shortcuts for modal, flashcards & quiz
     document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && ui.pubProfileOpen) {
+        closePublicProfileModal();
+        return;
+      }
       if (e.key === 'Escape' && ui.fbModalOpen) {
         closeFeedbackModal();
         return;
@@ -5429,6 +5981,7 @@
       startOnlineHeartbeat();
       if (Store.refreshDailyChallenge) Store.refreshDailyChallenge().catch(() => {});
       if (Store.refreshDuelsOverview) Store.refreshDuelsOverview(true).catch(() => {});
+      if (Store.refreshDmUnreadCount) Store.refreshDmUnreadCount().catch(() => {});
     }
     render();
   }
