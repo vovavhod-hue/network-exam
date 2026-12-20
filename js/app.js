@@ -52,6 +52,7 @@
     flashcards: { title: 'Карточки для запоминания', sub: '49 быстрых карточек: порты, OSI, AD, STP, формулы и команды' },
     cheatsheet: { title: 'Шпаргалка к экзамену', sub: 'Компактные сводные таблицы (удобно распечатать или сохранить в PDF)' },
     leaderboard: { title: 'Таблица лидеров', sub: 'Рейтинг участников по общей готовности — первому месту достаётся корона' },
+    duels: { title: 'Дуэли и рейтинг (Elo)', sub: 'Кто быстрее настроит роутер/коммутатор, разобьёт подсеть или ответит на билет' },
     chat: { title: 'Общий чат', sub: 'Живое общение всех участников — задавайте вопросы и помогайте друг другу' },
     reviews: { title: 'Отзывы о сайте', sub: 'Оценка и впечатления участников — администратор может модерировать отзывы' },
     quiz: { title: 'Тест-разминка (опционально)', sub: 'На экзамене теста нет — используйте для быстрой проверки терминов и портов' },
@@ -165,6 +166,27 @@
     chatDraft: '',
     chatPollId: null,
     onlineHeartbeatId: null,
+    // Duels & Elo
+    duelsTab: 'lobby', // 'lobby' | 'mine' | 'rating'
+    duelCreateMode: 'mix',
+    duelCreatePrivate: false,
+    duelJoinCode: '',
+    activeDuel: null,
+    duelPlaying: false,
+    duelPollId: null,
+    duelTimerId: null,
+    duelSubnetProb: null,
+    duelSubnetAns: { mask: '', net: '', first: '', last: '', broadcast: '', hosts: '' },
+    duelCliLab: null,
+    duelCliMode: 'build',
+    duelCliStep: 0,
+    duelCliChips: [],
+    duelCliLog: [],
+    duelCliWrong: null,
+    duelBug: null,
+    duelBugSelected: new Set(),
+    duelTheoryTopic: null,
+    duelTheoryText: '',
     // Daily Challenge
     dailyOpen: false,
     dailyAnswer: '',
@@ -404,10 +426,45 @@
     }
   }
 
+  function stopDuelsTimers() {
+    if (ui.duelPollId) { clearInterval(ui.duelPollId); ui.duelPollId = null; }
+    if (ui.duelTimerId) { clearInterval(ui.duelTimerId); ui.duelTimerId = null; }
+  }
+
+  function updateDuelsBadge() {
+    const b = $('#badgeDuelsOpen');
+    if (!b || !Store.getDuelsOverview) return;
+    const n = Store.isAuthenticated() ? (Store.getDuelsOverview().openCount || 0) : 0;
+    b.hidden = n <= 0;
+    b.textContent = String(n);
+  }
+
+  function resetDuelArenaState() {
+    if (ui.duelTimerId) { clearInterval(ui.duelTimerId); ui.duelTimerId = null; }
+    ui.duelPlaying = false;
+    ui.duelSubnetProb = null;
+    ui.duelSubnetAns = { mask: '', net: '', first: '', last: '', broadcast: '', hosts: '' };
+    ui.duelCliLab = null;
+    ui.duelCliMode = 'build';
+    ui.duelCliStep = 0;
+    ui.duelCliChips = [];
+    ui.duelCliLog = [];
+    ui.duelCliWrong = null;
+    ui.duelBug = null;
+    ui.duelBugSelected = new Set();
+    ui.duelTheoryTopic = null;
+    ui.duelTheoryText = '';
+  }
+
   function resetEphemeralUserState() {
     stopExamTimer();
     stopChatPolling();
     stopOnlineHeartbeat();
+    stopDuelsTimers();
+    ui.activeDuel = null;
+    resetDuelArenaState();
+    ui.duelsTab = 'lobby';
+    ui.duelJoinCode = '';
     if (window.VoiceDictation) VoiceDictation.stop();
     ui.quizSession = null;
     ui.theoryOnlyWeak = false;
@@ -585,6 +642,7 @@
     $('#badgeCli').textContent = `${r.cliSolved}/${r.totalCli}`;
     updateFeedbackBadges();
     updateChatUnreadBadge();
+    updateDuelsBadge();
   }
 
   function stopExamTimer() {
@@ -666,6 +724,7 @@
     }
     if (window.VoiceDictation) VoiceDictation.stop();
     if (view !== 'chat') stopChatPolling();
+    if (view !== 'duels') stopDuelsTimers();
     currentView = view;
     $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === view));
     $('#pageTitle').textContent = VIEW_META[view].title;
@@ -711,6 +770,12 @@
     }
     if (view === 'dashboard' && Store.refreshDailyChallenge) {
       Store.refreshDailyChallenge().then(() => { if (currentView === 'dashboard') render(); }).catch(() => {});
+    }
+    if (view === 'duels' && Store.refreshDuelsOverview) {
+      startDuelsPolling();
+      Store.refreshDuelsOverview(false)
+        .then(() => { updateDuelsBadge(); if (currentView === 'duels') render(); })
+        .catch(() => { if (currentView === 'duels') render(); });
     }
   }
 
@@ -842,6 +907,7 @@
     else if (currentView === 'flashcards') renderFlashcards(root);
     else if (currentView === 'cheatsheet') renderCheatsheet(root);
     else if (currentView === 'leaderboard') renderLeaderboard(root);
+    else if (currentView === 'duels') renderDuels(root);
     else if (currentView === 'chat') renderChat(root);
     else if (currentView === 'reviews') renderReviews(root);
     else if (currentView === 'exam') renderExam(root);
@@ -3208,6 +3274,29 @@
           </div>
         </div>
 
+        ${(() => {
+          const dOv = Store.getDuelsOverview ? Store.getDuelsOverview() : null;
+          const ds = dOv && dOv.myStats;
+          if (!ds || !Store.getDuelRankTier) return '';
+          const tier = Store.getDuelRankTier(ds.rating);
+          const total = ds.wins + ds.losses + ds.draws;
+          return `
+            <div class="card">
+              <div class="row-wrap" style="justify-content:space-between">
+                <div class="duel-elo-badge">
+                  <div class="duel-elo-icon">${tier.icon}</div>
+                  <div>
+                    <div class="text-sm text-soft">Рейтинг дуэлей (Elo)</div>
+                    <div class="duel-elo-num" style="color:${tier.color}">${ds.rating} Elo <span class="chip blue" style="vertical-align:middle;font-family:var(--font-sans)">${esc(tier.label)}</span></div>
+                    <div class="text-sm text-soft">Побед: ${ds.wins} · Поражений: ${ds.losses} · Ничьих: ${ds.draws}${total ? ` · Пик: ${ds.peakRating}` : ''}</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" id="profGoDuelsBtn">⚔️ Открыть дуэли</button>
+              </div>
+            </div>
+          `;
+        })()}
+
         <div class="card">
           <h3 class="card-title mb-12">Успеваемость по модулям</h3>
           <div class="stack-12">
@@ -3323,6 +3412,7 @@
     `;
 
     if ($('#profGoAdmin')) $('#profGoAdmin').onclick = () => navigate('admin');
+    if ($('#profGoDuelsBtn')) $('#profGoDuelsBtn').onclick = () => navigate('duels');
     $('#profLogoutBtn').onclick = handleLogout;
     if ($('#avatarUploadBtn')) {
       $('#avatarUploadBtn').onclick = () => $('#avatarFileInput').click();
@@ -3584,6 +3674,758 @@
       }
       if (currentView === 'leaderboard') render();
     };
+  }
+
+  // =========================================================
+  // 9b-2. DUELS ARENA & ELO RATING
+  // =========================================================
+  const DUEL_MODE_META = {
+    mix: { icon: '🎲', label: 'Случайный', short: 'Микс всех режимов' },
+    subnet: { icon: '🌐', label: 'Подсети IP/CIDR', short: 'Маска, сеть, хосты, bcast' },
+    cli: { icon: '💻', label: 'Cisco IOS CLI', short: 'Настройка роутера / свитча' },
+    bug: { icon: '🕵️', label: 'Ошибка в конфиге', short: 'Поиск багов в Cisco IOS' },
+    theory: { icon: '📝', label: 'Вопрос билета', short: 'Ответ по сути (есть диктовка)' }
+  };
+
+  function fmtDuelTime(ms) {
+    if (ms === null || ms === undefined || isNaN(ms)) return '—';
+    const totalSec = Math.max(0, ms) / 1000;
+    const mins = Math.floor(totalSec / 60);
+    const secs = Math.floor(totalSec % 60);
+    const tenths = Math.floor((totalSec - Math.floor(totalSec)) * 10);
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
+  }
+
+  function startDuelLiveClock() {
+    if (ui.duelTimerId) { clearInterval(ui.duelTimerId); ui.duelTimerId = null; }
+    ui.duelTimerId = setInterval(() => {
+      if (currentView !== 'duels' || !ui.duelPlaying || !ui.activeDuel) {
+        if (ui.duelTimerId) { clearInterval(ui.duelTimerId); ui.duelTimerId = null; }
+        return;
+      }
+      const my = ui.activeDuel.mySide === 'challenger' ? ui.activeDuel.challenger : ui.activeDuel.opponent;
+      const startMs = my && my.startedAt ? (Date.parse(my.startedAt) || Date.now()) : Date.now();
+      const el = $('#duelLiveTimer');
+      if (el) el.textContent = fmtDuelTime(Date.now() - startMs);
+    }, 200);
+  }
+
+  function startDuelsPolling() {
+    if (ui.duelPollId) { clearInterval(ui.duelPollId); ui.duelPollId = null; }
+    ui.duelPollId = setInterval(() => {
+      if (currentView !== 'duels' || document.visibilityState !== 'visible' || !Store.isAuthenticated()) return;
+      if (ui.activeDuel && ui.activeDuel.status !== 'finished' && ui.activeDuel.status !== 'cancelled') {
+        if (ui.duelPlaying) return; // не сбрасываем фокус во время решения
+        Store.getDuelDetail(ui.activeDuel.id).then(res => {
+          if (!res.ok || !res.duel || currentView !== 'duels' || !ui.activeDuel || ui.activeDuel.id !== res.duel.id) return;
+          const prevStatus = ui.activeDuel.status;
+          const prevOpp = !!ui.activeDuel.opponent;
+          const prevOppSub = !!(ui.activeDuel.opponent && ui.activeDuel.opponent.submitted);
+          ui.activeDuel = res.duel;
+          if (res.duel.status !== prevStatus || !!res.duel.opponent !== prevOpp || !!(res.duel.opponent && res.duel.opponent.submitted) !== prevOppSub) {
+            if (res.duel.status === 'finished') {
+              Store.refreshDuelsOverview(true).catch(() => {});
+              toast('Дуэль завершена! Итоги готовы.');
+            }
+            render();
+          }
+        }).catch(() => {});
+      } else if (!ui.activeDuel) {
+        Store.refreshDuelsOverview(true).catch(() => {});
+      }
+    }, 4500);
+  }
+
+  function initDuelArenaFor(duel) {
+    resetDuelArenaState();
+    ui.duelPlaying = true;
+    if (duel.mode === 'subnet') {
+      ui.duelSubnetProb = Store.buildDuelSubnetProblem(duel.seed);
+      ui.duelSubnetAns = { mask: '', net: '', first: '', last: '', broadcast: '', hosts: '' };
+    } else if (duel.mode === 'cli') {
+      const lab = CLI_LABS.find(l => l.id === duel.challengeKey) || CLI_LABS[0];
+      ui.duelCliLab = lab;
+      ui.duelCliMode = 'build';
+      ui.duelCliStep = 0;
+      ui.duelCliChips = shuffle(lab.steps.map((s, idx) => ({ idx, cmd: s.cmd, used: false })));
+      ui.duelCliLog = [{ cls: 'hint', text: `! Дуэль: соберите ${lab.steps.length} команд быстрее соперника (без подсказок).` }];
+      ui.duelCliWrong = null;
+    } else if (duel.mode === 'bug') {
+      const bugs = window.CONFIG_BUGS || [];
+      ui.duelBug = bugs.find(b => b.id === duel.challengeKey) || bugs[0];
+      ui.duelBugSelected = new Set();
+    } else if (duel.mode === 'theory') {
+      ui.duelTheoryTopic = THEORY_DATA.find(t => String(t.id) === String(duel.challengeKey)) || THEORY_DATA[0];
+      ui.duelTheoryText = '';
+    }
+    startDuelLiveClock();
+  }
+
+  function duelNextLeagueInfo(rating) {
+    const thresholds = [
+      { min: 900, label: 'Серебро' },
+      { min: 1050, label: 'Золото' },
+      { min: 1200, label: 'Платина' },
+      { min: 1350, label: 'Алмаз' },
+      { min: 1500, label: 'Легенда' }
+    ];
+    for (const t of thresholds) {
+      if (rating < t.min) {
+        const prev = t.min === 900 ? 700 : t.min - 150;
+        const pct = Math.max(0, Math.min(100, Math.round(((rating - prev) / (t.min - prev)) * 100)));
+        return { label: t.label, left: t.min - rating, pct };
+      }
+    }
+    return { label: 'Макс. лига', left: 0, pct: 100 };
+  }
+
+  async function submitDuelScore(duel, score, solved, summary) {
+    if (window.VoiceDictation) VoiceDictation.stop();
+    if (ui.duelTimerId) { clearInterval(ui.duelTimerId); ui.duelTimerId = null; }
+    const res = await Store.submitDuelAttempt(duel.id, score, solved, summary);
+    if (!res.ok) {
+      toast(res.error, 4500);
+      startDuelLiveClock();
+      return false;
+    }
+    ui.activeDuel = res.duel;
+    ui.duelPlaying = false;
+    if (res.duel && res.duel.status === 'finished') toast('Дуэль завершена! Смотрите результаты и Elo.');
+    else toast('Ваш результат отправлен! Ждём соперника.');
+    render();
+    return true;
+  }
+
+  function renderDuelSideHtml(side, label, isWinner, reveal) {
+    if (!side) {
+      return `
+        <div class="duel-player-box right">
+          <div class="user-avatar">?</div>
+          <div class="duel-player-info">
+            <strong>Ожидаем соперника…</strong>
+            <div class="text-sm text-soft">${esc(label)}</div>
+          </div>
+        </div>
+      `;
+    }
+    const tier = Store.getDuelRankTier(side.rating);
+    const stText = side.submitted
+      ? (reveal ? `Балл: ${side.score}% · ${fmtDuelTime(side.timeMs)}` : (side.isMe ? `Сдано: ${side.score}% · ${fmtDuelTime(side.timeMs)}` : 'Готово (скрыто до финала)'))
+      : (side.started ? 'Решает прямо сейчас…' : 'Ещё не начал(а)');
+    const deltaHtml = (reveal && side.eloDelta !== null)
+      ? (side.eloDelta > 0 ? `<span class="elo-delta-pos">+${side.eloDelta} Elo</span>`
+        : side.eloDelta < 0 ? `<span class="elo-delta-neg">${side.eloDelta} Elo</span>`
+        : `<span class="elo-delta-zero">±0 Elo</span>`)
+      : '';
+    return `
+      <div class="duel-player-box ${label === 'Соперник' ? 'right' : ''} ${isWinner ? 'winner' : ''}">
+        ${renderAvatarHtml(safeDisplayName(side.name), side.avatarUrl, isWinner ? 'gold' : '')}
+        <div class="duel-player-info">
+          <strong>${isWinner ? '👑 ' : ''}${esc(safeDisplayName(side.name))}${side.isMe ? ' <span class="chip blue">Вы</span>' : ''}</strong>
+          <div class="text-sm text-soft">${tier.icon} ${side.rating} Elo ${deltaHtml ? '· ' + deltaHtml : ''}</div>
+          <div class="text-sm" style="margin-top:2px"><b>${esc(stText)}</b></div>
+          ${(reveal && side.summary) ? `<div class="text-sm text-soft">${esc(side.summary)}</div>` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderDuelArenaBody(d) {
+    if (d.mode === 'subnet') {
+      const p = ui.duelSubnetProb || Store.buildDuelSubnetProblem(d.seed);
+      const a = ui.duelSubnetAns;
+      return `
+        <div class="card stack-12">
+          <div class="blitz-target">
+            <div>
+              <div class="text-sm text-soft">Вычислите параметры подсети:</div>
+              <div class="blitz-target-ip">${esc(p.ip)}/${p.prefix}</div>
+            </div>
+            <span class="duel-timer-pill" id="duelLiveTimer">00:00.0</span>
+          </div>
+          <div class="grid-3">
+            <div class="field"><label>Маска подсети</label><input class="input mono" id="dsMask" placeholder="255.255.255.192" value="${esc(a.mask)}" /></div>
+            <div class="field"><label>Адрес сети</label><input class="input mono" id="dsNet" placeholder="192.168.1.0" value="${esc(a.net)}" /></div>
+            <div class="field"><label>Первый хост</label><input class="input mono" id="dsFirst" placeholder="192.168.1.1" value="${esc(a.first)}" /></div>
+            <div class="field"><label>Последний хост</label><input class="input mono" id="dsLast" placeholder="192.168.1.62" value="${esc(a.last)}" /></div>
+            <div class="field"><label>Broadcast</label><input class="input mono" id="dsBcast" placeholder="192.168.1.63" value="${esc(a.broadcast)}" /></div>
+            <div class="field"><label>Доступно хостов</label><input class="input mono" id="dsHosts" placeholder="62" value="${esc(a.hosts)}" /></div>
+          </div>
+          <div class="row-wrap">
+            <button type="button" class="btn btn-primary" id="duelSubmitSubnetBtn">Сдать решение</button>
+          </div>
+        </div>
+      `;
+    }
+    if (d.mode === 'cli') {
+      const lab = ui.duelCliLab || CLI_LABS[0];
+      const step = ui.duelCliStep;
+      const cur = lab.steps[step] || null;
+      const pct = Math.round((step / lab.steps.length) * 100);
+      return `
+        <div class="stack-12">
+          <div class="card">
+            <div class="row-wrap" style="justify-content:space-between">
+              <div>
+                <h3 class="card-title">${esc(lab.title)}</h3>
+                <p class="card-subtitle">${esc(lab.goal)} · Прогресс: <b>${step}/${lab.steps.length}</b> (${pct}%)</p>
+              </div>
+              <div class="row-wrap" style="gap:8px">
+                <div class="tabs">
+                  <button type="button" class="tab-btn ${ui.duelCliMode === 'build' ? 'active' : ''}" data-dclimode="build">Сборка</button>
+                  <button type="button" class="tab-btn ${ui.duelCliMode === 'type' ? 'active' : ''}" data-dclimode="type">Ввод</button>
+                </div>
+                <span class="duel-timer-pill" id="duelLiveTimer">00:00.0</span>
+              </div>
+            </div>
+          </div>
+          <div class="terminal-shell">
+            <div class="terminal-top">
+              <span class="t-dot r"></span><span class="t-dot y"></span><span class="t-dot g"></span>
+              <span style="margin-left:6px">${esc(lab.id)} — Дуэль (${step}/${lab.steps.length})</span>
+            </div>
+            <div class="terminal-body" id="duelTermBody">
+              ${ui.duelCliLog.map(l => `<div class="t-line ${l.cls}">${esc(l.text)}</div>`).join('')}
+              ${cur ? `<div class="t-line hint" style="margin-top:8px">▶ Шаг ${step + 1}: ${esc(cur.desc)}</div>` : ''}
+            </div>
+            ${ui.duelCliMode === 'type' && cur ? `
+              <div class="terminal-input-row">
+                <span class="terminal-prompt">${esc(cur.prompt)}</span>
+                <input class="terminal-input" id="duelCliInput" placeholder="Команда Cisco IOS + Enter…" autocomplete="off" spellcheck="false" />
+              </div>
+            ` : ''}
+          </div>
+          ${ui.duelCliMode === 'build' && cur ? `
+            <div class="card">
+              <div class="cmd-bank">
+                ${ui.duelCliChips.map(ch => `
+                  <button type="button" class="cmd-chip ${ch.used ? 'used' : ''} ${ui.duelCliWrong === ch.idx ? 'wrong-flash' : ''}" data-dchip="${ch.idx}" ${ch.used ? 'disabled' : ''}>${esc(ch.cmd)}</button>
+                `).join('')}
+              </div>
+            </div>
+          ` : ''}
+          <div class="row-wrap">
+            <button type="button" class="btn btn-sm" id="duelEarlyCliSubmit">Сдать текущий прогресс (${pct}%)</button>
+          </div>
+        </div>
+      `;
+    }
+    if (d.mode === 'bug') {
+      const bug = ui.duelBug || (window.CONFIG_BUGS && window.CONFIG_BUGS[0]);
+      const sel = ui.duelBugSelected instanceof Set ? ui.duelBugSelected : new Set();
+      return `
+        <div class="stack-12">
+          <div class="card">
+            <div class="row-wrap" style="justify-content:space-between">
+              <div>
+                <h3 class="card-title">Найдите ошибку: ${esc(bug.title)}</h3>
+                <p class="card-subtitle">${esc(bug.prompt)} <b>Нужно отметить строк: ${bug.bugLines.length}.</b></p>
+              </div>
+              <span class="duel-timer-pill" id="duelLiveTimer">00:00.0</span>
+            </div>
+          </div>
+          <div class="terminal-shell">
+            <div class="terminal-top">
+              <span class="t-dot r"></span><span class="t-dot y"></span><span class="t-dot g"></span>
+              <span style="margin-left:6px">duel-bug-${bug.num}.cfg</span>
+            </div>
+            <div class="bug-terminal-lines">
+              ${bug.lines.map((line, i) => `
+                <button type="button" class="bug-line ${sel.has(i) ? 'selected' : ''}" data-dbug-line="${i}">
+                  <span class="bug-line-num">${i + 1}</span>
+                  <span>${esc(line)}</span>
+                  ${sel.has(i) ? '<span class="bug-line-tag" style="background:rgba(59,130,246,.35)">Выбрано</span>' : ''}
+                </button>
+              `).join('')}
+            </div>
+          </div>
+          <div class="row-wrap">
+            <button type="button" class="btn btn-primary" id="duelSubmitBugBtn" ${sel.size === 0 ? 'disabled' : ''}>Отправить выбор (${sel.size}/${bug.bugLines.length})</button>
+          </div>
+        </div>
+      `;
+    }
+    const t = ui.duelTheoryTopic || THEORY_DATA[0];
+    return `
+      <div class="card stack-12">
+        <div class="row-wrap" style="justify-content:space-between">
+          <div>
+            <span class="chip blue">Билет Q${t.id}</span>
+            <h3 class="card-title mt-8">${esc(t.title)}</h3>
+          </div>
+          <span class="duel-timer-pill" id="duelLiveTimer">00:00.0</span>
+        </div>
+        <div class="exam-q-head">
+          <span class="text-sm text-soft">Раскройте главную суть своими словами (проверит автооценка по смыслу):</span>
+          <span class="word-counter" id="duelTheoryWc">Слов: ${countWords(ui.duelTheoryText)}</span>
+        </div>
+        <textarea id="duelTheoryTa" class="textarea answer-textarea-lg" placeholder="Напишите или надиктуйте ответ…">${esc(ui.duelTheoryText)}</textarea>
+        ${voiceInterimHtml('duel-q')}
+        <div class="row-wrap">
+          ${micBtnHtml('duel-q')}
+          <button type="button" class="btn btn-primary" id="duelSubmitTheoryBtn">Отправить ответ</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderDuelRoom(root) {
+    const d = ui.activeDuel;
+    const meta = DUEL_MODE_META[d.mode] || DUEL_MODE_META.mix;
+    const my = d.mySide === 'challenger' ? d.challenger : d.opponent;
+    const reveal = d.status === 'finished';
+    const won = reveal && d.winnerSide === d.mySide;
+    const lost = reveal && d.winnerSide && d.winnerSide !== 'draw' && d.winnerSide !== d.mySide;
+    const draw = reveal && d.winnerSide === 'draw';
+    const myDelta = (reveal && my && my.eloDelta !== null) ? my.eloDelta : 0;
+
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card">
+          <div class="row-wrap mb-12" style="justify-content:space-between">
+            <button type="button" class="btn btn-sm" id="duelBackBtn">← К дуэлям</button>
+            <div class="row-wrap" style="gap:8px">
+              <span class="chip blue">${meta.icon} ${esc(meta.label)}</span>
+              ${d.roomCode && d.status !== 'finished' ? `
+                <button type="button" class="duel-code-box" id="duelCopyCodeBtn" title="Нажмите, чтобы скопировать код">
+                  <span>${esc(d.roomCode)}</span>
+                  <span style="font-size:12px;letter-spacing:0">📋</span>
+                </button>
+              ` : ''}
+            </div>
+          </div>
+          <div class="duel-vs-header">
+            ${renderDuelSideHtml(d.challenger, 'Создатель', reveal && d.winnerSide === 'challenger', reveal)}
+            <div class="duel-vs-badge">VS</div>
+            ${renderDuelSideHtml(d.opponent, 'Соперник', reveal && d.winnerSide === 'opponent', reveal)}
+          </div>
+        </div>
+
+        ${reveal ? `
+          <div class="duel-result-banner ${won ? 'win' : lost ? 'loss' : 'draw'}">
+            <h2>${won ? '🏆 Победа!' : lost ? '😔 Поражение' : '🤝 Ничья'} ${myDelta !== 0 ? `(${myDelta > 0 ? '+' : ''}${myDelta} Elo)` : '(±0 Elo)'}</h2>
+            <p class="text-muted" style="margin:0 0 12px">
+              ${won ? 'Вы оказались точнее или быстрее соперника по серверному таймеру!'
+                : lost ? 'В этот раз соперник был сильнее — берите реванш!'
+                : 'Абсолютное равенство по точности и времени.'}
+            </p>
+            <div class="row-wrap" style="justify-content:center">
+              <button type="button" class="btn btn-primary" id="duelRematchBtn">⚔️ Новая дуэль (${esc(meta.label)})</button>
+              <button type="button" class="btn" id="duelFinishBackBtn">← К списку и рейтингу</button>
+            </div>
+          </div>
+        ` : my && my.submitted ? `
+          <div class="card" style="text-align:center">
+            <h3 style="margin:0 0 6px">Ваш ход сдан: ${my.score}% за ${fmtDuelTime(my.timeMs)}</h3>
+            <p class="text-muted" style="margin:0 0 12px">
+              ${d.opponent ? 'Ждём, пока соперник завершит свою попытку (обновляется автоматически каждые 4 сек)…' : 'Вызов активен в лобби! Поделитесь кодом комнаты с другом или подождите, пока кто-то примет дуэль.'}
+            </p>
+            <div class="row-wrap" style="justify-content:center">
+              <button type="button" class="btn btn-sm" id="duelCheckNowBtn">Проверить статус</button>
+              <button type="button" class="btn btn-sm" id="duelWaitBackBtn">Вернуться в лобби</button>
+            </div>
+          </div>
+        ` : ui.duelPlaying ? renderDuelArenaBody(d) : `
+          <div class="card" style="text-align:center">
+            <h3 style="margin:0 0 8px">Готовы начать свой ход?</h3>
+            <p class="text-muted" style="max-width:520px; margin:0 auto 14px">
+              Оба участника получают <b>одинаковое задание</b>. Побеждает тот, у кого выше точность (%), а при равном % — кто быстрее по серверному таймеру.
+            </p>
+            <div class="row-wrap" style="justify-content:center">
+              <button type="button" class="btn btn-primary btn-lg" id="duelStartPlayBtn">🚀 Начать мой ход (запустить таймер)</button>
+              ${d.status === 'waiting' && d.mySide === 'challenger' ? `<button type="button" class="btn btn-danger btn-sm" id="duelCancelRoomBtn">Отменить вызов</button>` : ''}
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+
+    $('#duelBackBtn').onclick = () => {
+      if (ui.duelPlaying && !confirm('Таймер уже запущен на сервере. Выйти из экрана задания? Вы сможете вернуться.')) return;
+      if (window.VoiceDictation) VoiceDictation.stop();
+      resetDuelArenaState();
+      ui.activeDuel = null;
+      render();
+    };
+    if ($('#duelFinishBackBtn')) $('#duelFinishBackBtn').onclick = () => { resetDuelArenaState(); ui.activeDuel = null; render(); };
+    if ($('#duelWaitBackBtn')) $('#duelWaitBackBtn').onclick = () => { resetDuelArenaState(); ui.activeDuel = null; render(); };
+    if ($('#duelCopyCodeBtn')) $('#duelCopyCodeBtn').onclick = () => {
+      if (navigator.clipboard) navigator.clipboard.writeText(d.roomCode).then(() => toast(`Код ${d.roomCode} скопирован!`));
+      else toast(`Код комнаты: ${d.roomCode}`);
+    };
+    if ($('#duelCheckNowBtn')) $('#duelCheckNowBtn').onclick = async () => {
+      const res = await Store.getDuelDetail(d.id);
+      if (res.ok && res.duel) { ui.activeDuel = res.duel; render(); }
+      else if (res.error) toast(res.error, 4000);
+    };
+    if ($('#duelCancelRoomBtn')) $('#duelCancelRoomBtn').onclick = async () => {
+      if (!confirm('Отменить этот вызов?')) return;
+      const res = await Store.cancelDuel(d.id);
+      if (!res.ok) { toast(res.error, 4500); return; }
+      toast('Вызов отменён');
+      resetDuelArenaState();
+      ui.activeDuel = null;
+      render();
+    };
+    if ($('#duelRematchBtn')) $('#duelRematchBtn').onclick = async () => {
+      const res = await Store.createDuel(d.mode, d.isPrivate);
+      if (!res.ok) { toast(res.error, 4500); return; }
+      ui.activeDuel = res.duel;
+      resetDuelArenaState();
+      toast(`Создан новый вызов (код ${res.duel.roomCode})`);
+      render();
+    };
+    if ($('#duelStartPlayBtn')) $('#duelStartPlayBtn').onclick = async () => {
+      const b = $('#duelStartPlayBtn');
+      b.disabled = true;
+      b.textContent = 'Запускаем таймер…';
+      const res = await Store.startDuelAttempt(d.id);
+      if (!res.ok) {
+        b.disabled = false;
+        b.textContent = '🚀 Начать мой ход (запустить таймер)';
+        toast(res.error, 4500);
+        return;
+      }
+      ui.activeDuel = res.duel;
+      initDuelArenaFor(res.duel);
+      render();
+    };
+
+    // Bind active arena handlers
+    if (ui.duelPlaying && d.mode === 'subnet') {
+      const syncS = () => {
+        if ($('#dsMask')) ui.duelSubnetAns.mask = $('#dsMask').value;
+        if ($('#dsNet')) ui.duelSubnetAns.net = $('#dsNet').value;
+        if ($('#dsFirst')) ui.duelSubnetAns.first = $('#dsFirst').value;
+        if ($('#dsLast')) ui.duelSubnetAns.last = $('#dsLast').value;
+        if ($('#dsBcast')) ui.duelSubnetAns.broadcast = $('#dsBcast').value;
+        if ($('#dsHosts')) ui.duelSubnetAns.hosts = $('#dsHosts').value;
+      };
+      ['#dsMask', '#dsNet', '#dsFirst', '#dsLast', '#dsBcast', '#dsHosts'].forEach(s => { const el = $(s); if (el) el.oninput = syncS; });
+      $('#duelSubmitSubnetBtn').onclick = async () => {
+        syncS();
+        const b = $('#duelSubmitSubnetBtn');
+        b.disabled = true; b.textContent = 'Проверяем…';
+        const p = ui.duelSubnetProb || Store.buildDuelSubnetProblem(d.seed);
+        const chk = SubnetEngine.checkBlitzAnswer(p, ui.duelSubnetAns);
+        const okCount = Object.values(chk.fieldStatus).filter(v => v === 'ok').length;
+        const score = Math.round((okCount / 6) * 100);
+        await submitDuelScore(d, score, chk.ok, `${okCount}/6 полей (${p.ip}/${p.prefix})`);
+      };
+    } else if (ui.duelPlaying && d.mode === 'cli') {
+      const lab = ui.duelCliLab || CLI_LABS[0];
+      const cur = lab.steps[ui.duelCliStep];
+      const tb = $('#duelTermBody');
+      if (tb) tb.scrollTop = tb.scrollHeight;
+      $$('[data-dclimode]', root).forEach(b => b.onclick = () => { ui.duelCliMode = b.dataset.dclimode; render(); });
+      const acceptStep = async typedText => {
+        ui.duelCliLog.push({ cls: 'done', text: `${cur.prompt} ${typedText}` });
+        const chip = ui.duelCliChips.find(c => c.idx === ui.duelCliStep);
+        if (chip) chip.used = true;
+        ui.duelCliWrong = null;
+        ui.duelCliStep++;
+        if (ui.duelCliStep >= lab.steps.length) {
+          await submitDuelScore(d, 100, true, `${lab.steps.length}/${lab.steps.length} команд`);
+        } else {
+          render();
+        }
+      };
+      $$('[data-dchip]', root).forEach(b => b.onclick = () => {
+        const idx = Number(b.dataset.dchip);
+        if (idx === ui.duelCliStep) acceptStep(lab.steps[idx].cmd);
+        else {
+          ui.duelCliWrong = idx;
+          ui.duelCliLog.push({ cls: 'err', text: `% Неверный шаг — теряете время! (${cur.desc})` });
+          render();
+        }
+      });
+      const inp = $('#duelCliInput');
+      if (inp) {
+        inp.focus();
+        inp.onkeydown = e => {
+          if (e.key !== 'Enter') return;
+          const val = inp.value;
+          const n = normCmd(val);
+          if (!n) return;
+          const accepted = [cur.cmd, ...(cur.alt || [])].map(normCmd);
+          if (accepted.includes(n)) acceptStep(val.trim());
+          else {
+            ui.duelCliLog.push({ cls: 'err', text: `${cur.prompt} ${val.trim()} -> % Неверно` });
+            render();
+          }
+        };
+      }
+      $('#duelEarlyCliSubmit').onclick = async () => {
+        if (!confirm('Сдать текущий прогресс и завершить ход?')) return;
+        const score = Math.round((ui.duelCliStep / lab.steps.length) * 100);
+        await submitDuelScore(d, score, ui.duelCliStep >= lab.steps.length, `${ui.duelCliStep}/${lab.steps.length} команд`);
+      };
+    } else if (ui.duelPlaying && d.mode === 'bug') {
+      const bug = ui.duelBug || (window.CONFIG_BUGS && window.CONFIG_BUGS[0]);
+      $$('[data-dbug-line]', root).forEach(b => b.onclick = () => {
+        const i = Number(b.dataset.dbugLine);
+        if (ui.duelBugSelected.has(i)) ui.duelBugSelected.delete(i);
+        else ui.duelBugSelected.add(i);
+        render();
+      });
+      $('#duelSubmitBugBtn').onclick = async () => {
+        const b = $('#duelSubmitBugBtn');
+        b.disabled = true; b.textContent = 'Отправляем…';
+        const bugSet = new Set(bug.bugLines);
+        let hits = 0, wrongs = 0;
+        ui.duelBugSelected.forEach(i => { if (bugSet.has(i)) hits++; else wrongs++; });
+        const exact = hits === bugSet.size && wrongs === 0;
+        const score = exact ? 100 : Math.max(0, Math.round(((hits - wrongs * 0.5) / bugSet.size) * 100));
+        await submitDuelScore(d, score, exact, `Найдено ${hits}/${bugSet.size}, ошибок: ${wrongs}`);
+      };
+    } else if (ui.duelPlaying && d.mode === 'theory') {
+      const t = ui.duelTheoryTopic || THEORY_DATA[0];
+      const ta = $('#duelTheoryTa');
+      if (ta) ta.oninput = () => {
+        ui.duelTheoryText = ta.value;
+        const wc = $('#duelTheoryWc');
+        if (wc) wc.textContent = `Слов: ${countWords(ui.duelTheoryText)}`;
+      };
+      bindMicButtons(root, (_k, spoken) => {
+        const next = window.VoiceDictation && VoiceDictation.appendSpoken
+          ? VoiceDictation.appendSpoken(ui.duelTheoryText || '', spoken)
+          : ((ui.duelTheoryText.trim() ? ui.duelTheoryText.trim() + ' ' : '') + String(spoken || '').trim());
+        ui.duelTheoryText = next;
+        if (ta) ta.value = next;
+        const wc = $('#duelTheoryWc');
+        if (wc) wc.textContent = `Слов: ${countWords(ui.duelTheoryText)}`;
+      });
+      $('#duelSubmitTheoryBtn').onclick = async () => {
+        const b = $('#duelSubmitTheoryBtn');
+        b.disabled = true; b.textContent = 'Оцениваем…';
+        const g = AnswerGrader.gradeOpenAnswer(t.id, ui.duelTheoryText || '');
+        if ((ui.duelTheoryText || '').trim()) Store.recordOpenAnswer(t.id, g.pct);
+        await submitDuelScore(d, g.pct, g.pct >= 75, `Q${t.id}: суть ${g.pct}% (${g.points}/2)`);
+      };
+    }
+  }
+
+  function renderDuels(root) {
+    if (ui.activeDuel) {
+      renderDuelRoom(root);
+      return;
+    }
+    const ov = Store.getDuelsOverview ? Store.getDuelsOverview() : { myStats: { rating: 1000, peakRating: 1000, wins: 0, losses: 0, draws: 0, streak: 0, bestStreak: 0 }, openDuels: [], myDuels: [], leaderboard: [] };
+    const loading = Store.isDuelsLoading ? Store.isDuelsLoading() : false;
+    const err = Store.getDuelsError ? Store.getDuelsError() : '';
+    const ms = ov.myStats || { rating: 1000, peakRating: 1000, wins: 0, losses: 0, draws: 0, streak: 0, bestStreak: 0 };
+    const tier = Store.getDuelRankTier(ms.rating);
+    const nextL = duelNextLeagueInfo(ms.rating);
+    const totalGames = ms.wins + ms.losses + ms.draws;
+    const winrate = totalGames ? Math.round((ms.wins / totalGames) * 100) : 0;
+
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card">
+          <div class="duel-hero">
+            <div class="duel-elo-badge">
+              <div class="duel-elo-icon">${tier.icon}</div>
+              <div>
+                <div class="text-sm text-soft">Мой рейтинг дуэлей</div>
+                <div class="duel-elo-num" style="color:${tier.color}">${ms.rating} Elo</div>
+                <div class="row-wrap" style="gap:6px; margin-top:4px">
+                  <span class="chip blue">${esc(tier.label)}</span>
+                  ${nextL.left > 0 ? `<span class="text-sm text-soft">До «${esc(nextL.label)}»: +${nextL.left} Elo</span>` : '<span class="text-sm text-soft">Высшая лига!</span>'}
+                </div>
+                <div class="progress-track mt-4" style="width:200px"><div class="progress-fill good" style="width:${nextL.pct}%"></div></div>
+              </div>
+            </div>
+            <div class="duel-stat-strip">
+              <div class="duel-stat-pill"><strong>${ms.wins}</strong><span>Победы</span></div>
+              <div class="duel-stat-pill"><strong>${ms.losses}</strong><span>Пораж.</span></div>
+              <div class="duel-stat-pill"><strong>${ms.draws}</strong><span>Ничьи</span></div>
+              <div class="duel-stat-pill"><strong>${winrate}%</strong><span>Винрейт</span></div>
+              <div class="duel-stat-pill"><strong>${ms.streak}🔥</strong><span>Серия</span></div>
+              <div class="duel-stat-pill"><strong>${ms.peakRating}</strong><span>Пик Elo</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card stack-12">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div>
+              <h3 class="card-title">Бросить вызов (рейтинговая дуэль Elo)</h3>
+              <p class="card-subtitle">Можно сразу пройти свой ход — вызов появится в лобби, и соперник сразится с вашим результатом</p>
+            </div>
+            <form id="duelJoinCodeForm" class="row-wrap" style="gap:6px">
+              <input id="duelJoinCodeInp" class="input mono" maxlength="6" placeholder="Код (ABC123)" value="${esc(ui.duelJoinCode)}" style="width:130px; text-transform:uppercase" />
+              <button type="submit" class="btn btn-sm">Войти по коду</button>
+            </form>
+          </div>
+          <div class="duel-mode-grid">
+            ${Object.entries(DUEL_MODE_META).map(([key, m]) => `
+              <button type="button" class="duel-mode-btn ${ui.duelCreateMode === key ? 'active' : ''}" data-dmode="${key}">
+                <strong>${m.icon} ${esc(m.label)}</strong>
+                <span>${esc(m.short)}</span>
+              </button>
+            `).join('')}
+          </div>
+          <div class="row-wrap" style="justify-content:space-between">
+            <label class="row-wrap text-sm" style="cursor:pointer; user-select:none">
+              <input type="checkbox" id="duelPrivChk" ${ui.duelCreatePrivate ? 'checked' : ''} />
+              <span>Приватная дуэль (только по 6-значному коду)</span>
+            </label>
+            <button type="button" class="btn btn-primary" id="duelCreateBtn">⚔️ Создать дуэль</button>
+          </div>
+        </div>
+
+        ${err ? `<div class="result-box bad">${esc(err)}</div>` : ''}
+
+        <div class="card">
+          <div class="row-wrap mb-12" style="justify-content:space-between">
+            <div class="tabs">
+              <button type="button" class="tab-btn ${ui.duelsTab === 'lobby' ? 'active' : ''}" data-dtab="lobby">Открытые вызовы (${ov.openDuels.length})</button>
+              <button type="button" class="tab-btn ${ui.duelsTab === 'mine' ? 'active' : ''}" data-dtab="mine">Мои дуэли (${ov.myDuels.length})</button>
+              <button type="button" class="tab-btn ${ui.duelsTab === 'rating' ? 'active' : ''}" data-dtab="rating">🏆 Рейтинг Elo (${ov.leaderboard.length})</button>
+            </div>
+            <button type="button" class="btn btn-sm" id="duelsRefreshBtn" ${loading ? 'disabled' : ''}>${loading ? 'Обновляем…' : 'Обновить'}</button>
+          </div>
+
+          ${ui.duelsTab === 'lobby' ? (
+            ov.openDuels.length ? `<div class="stack-12">
+              ${ov.openDuels.map(d => {
+                const m = DUEL_MODE_META[d.mode] || DUEL_MODE_META.mix;
+                const ct = Store.getDuelRankTier(d.challenger.rating);
+                return `
+                  <div class="duel-lobby-card">
+                    <div class="row-wrap" style="gap:10px">
+                      ${renderAvatarHtml(safeDisplayName(d.challenger.name), d.challenger.avatarUrl, '')}
+                      <div>
+                        <div class="row-wrap" style="gap:6px">
+                          <b>${esc(safeDisplayName(d.challenger.name))}</b>
+                          <span class="text-sm text-soft">${ct.icon} ${d.challenger.rating} Elo</span>
+                          <span class="chip blue">${m.icon} ${esc(m.label)}</span>
+                        </div>
+                        <div class="text-sm text-soft">${d.challenger.submitted ? 'Соперник уже сдал свой ход — побей его время/балл!' : 'Ждёт соперника'} · ${esc(fmtDate(d.createdAt))}</div>
+                      </div>
+                    </div>
+                    <button type="button" class="btn btn-primary btn-sm" data-daccept="${esc(d.id)}">Принять вызов</button>
+                  </div>
+                `;
+              }).join('')}
+            </div>` : '<div class="empty-state">Сейчас нет открытых вызовов от других участников — создайте первую дуэль выше!</div>'
+          ) : ui.duelsTab === 'mine' ? (
+            ov.myDuels.length ? `<div class="stack-12">
+              ${ov.myDuels.map(d => {
+                const m = DUEL_MODE_META[d.mode] || DUEL_MODE_META.mix;
+                const my = d.mySide === 'challenger' ? d.challenger : d.opponent;
+                const opp = d.mySide === 'challenger' ? d.opponent : d.challenger;
+                const won = d.status === 'finished' && d.winnerSide === d.mySide;
+                const lost = d.status === 'finished' && d.winnerSide && d.winnerSide !== 'draw' && d.winnerSide !== d.mySide;
+                const statusChip = d.status === 'finished'
+                  ? (won ? `<span class="chip green">Победа +${my.eloDelta}</span>` : lost ? `<span class="chip red">Поражение ${my.eloDelta}</span>` : '<span class="chip amber">Ничья ±0</span>')
+                  : (my && my.submitted ? '<span class="chip blue">Ждём соперника</span>' : '<span class="chip amber">Нужно пройти ход</span>');
+                return `
+                  <div class="duel-lobby-card ${d.status === 'finished' ? `is-finished ${won ? 'win' : lost ? 'loss' : ''}` : ''}">
+                    <div>
+                      <div class="row-wrap" style="gap:6px">
+                        <span class="chip">${m.icon} ${esc(m.label)}</span>
+                        ${statusChip}
+                        ${d.roomCode && d.status !== 'finished' ? `<span class="mono text-sm"><b>Код: ${esc(d.roomCode)}</b></span>` : ''}
+                      </div>
+                      <div class="text-sm text-soft mt-4">
+                        Соперник: <b>${opp ? esc(safeDisplayName(opp.name)) : 'ожидание…'}</b>
+                        ${d.status === 'finished' ? ` · ${my.score}% (${fmtDuelTime(my.timeMs)}) vs ${opp.score}% (${fmtDuelTime(opp.timeMs)})` : ''}
+                      </div>
+                    </div>
+                    <div class="row-wrap" style="gap:6px">
+                      <button type="button" class="btn btn-sm ${d.status !== 'finished' && !(my && my.submitted) ? 'btn-primary' : ''}" data-dopen="${esc(d.id)}">${d.status === 'finished' ? 'Результат' : (my && my.submitted ? 'Статус' : 'Играть')}</button>
+                      ${d.status === 'waiting' && d.mySide === 'challenger' ? `<button type="button" class="btn btn-sm btn-danger" data-dcancel="${esc(d.id)}">Отменить</button>` : ''}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>` : '<div class="empty-state">У вас пока нет дуэлей — бросьте вызов выше!</div>'
+          ) : `
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Место</th><th>Игрок</th><th>Лига</th><th>Elo</th><th>В / П / Н</th><th>Винрейт</th><th>Серия</th></tr>
+                </thead>
+                <tbody>
+                  ${ov.leaderboard.length ? ov.leaderboard.map(r => {
+                    const rt = Store.getDuelRankTier(r.rating);
+                    const games = r.wins + r.losses + r.draws;
+                    const wr = games ? Math.round((r.wins / games) * 100) : 0;
+                    const isFirst = r.rank === 1 && games > 0;
+                    return `
+                      <tr class="${isFirst ? 'lb-row-first' : ''} ${r.isMe ? 'lb-row-me' : ''}">
+                        <td><span class="lb-rank-cell ${isFirst ? 'rank-1' : ''}">${isFirst ? crownIconSvg('sm') : ''}<span>#${r.rank}</span></span></td>
+                        <td><div class="lb-user-cell">${renderAvatarHtml(safeDisplayName(r.displayName), r.avatarUrl, isFirst ? 'gold' : '')}<b>${esc(safeDisplayName(r.displayName))}</b>${r.isMe ? '<span class="chip blue">Вы</span>' : ''}</div></td>
+                        <td><span class="chip" style="color:${rt.color}">${rt.icon} ${esc(rt.label)}</span></td>
+                        <td class="mono"><b>${r.rating}</b></td>
+                        <td class="mono">${r.wins} / ${r.losses} / ${r.draws}</td>
+                        <td class="mono">${games ? wr + '%' : '—'}</td>
+                        <td class="mono">${r.streak > 0 ? `${r.streak}🔥` : '0'}</td>
+                      </tr>
+                    `;
+                  }).join('') : '<tr><td colspan="7" class="text-soft" style="text-align:center;padding:18px">Сыграйте первую дуэль, чтобы попасть в рейтинг!</td></tr>'}
+                </tbody>
+              </table>
+            </div>
+            <div class="text-sm text-soft mt-12">Система рейтинга Elo (K=32, старт 1000 Elo). За победу над более сильным соперником даётся больше очков, при равном счёте побеждает более быстрое серверное время.</div>
+          `}
+        </div>
+      </div>
+    `;
+
+    $$('[data-dmode]', root).forEach(b => b.onclick = () => { ui.duelCreateMode = b.dataset.dmode; render(); });
+    $$('[data-dtab]', root).forEach(b => b.onclick = () => { ui.duelsTab = b.dataset.dtab; render(); });
+    if ($('#duelPrivChk')) $('#duelPrivChk').onchange = e => { ui.duelCreatePrivate = e.target.checked; };
+    if ($('#duelJoinCodeInp')) $('#duelJoinCodeInp').oninput = e => { ui.duelJoinCode = e.target.value.toUpperCase(); };
+    $('#duelsRefreshBtn').onclick = () => Store.refreshDuelsOverview(false).then(() => render()).catch(e => toast(e.message || 'Ошибка', 4000));
+
+    $('#duelCreateBtn').onclick = async () => {
+      const b = $('#duelCreateBtn');
+      b.disabled = true; b.textContent = 'Создаём…';
+      const res = await Store.createDuel(ui.duelCreateMode, ui.duelCreatePrivate);
+      if (!res.ok) { b.disabled = false; b.textContent = '⚔️ Создать дуэль'; toast(res.error, 4500); return; }
+      ui.activeDuel = res.duel;
+      resetDuelArenaState();
+      toast(`Дуэль создана! Код комнаты: ${res.duel.roomCode}`);
+      render();
+    };
+
+    $('#duelJoinCodeForm').onsubmit = async e => {
+      e.preventDefault();
+      const code = ui.duelJoinCode.trim().toUpperCase();
+      if (code.length !== 6) { toast('Введите 6-значный код комнаты'); return; }
+      const res = await Store.joinDuelByCode(code);
+      if (!res.ok) { toast(res.error, 4500); return; }
+      ui.duelJoinCode = '';
+      ui.activeDuel = res.duel;
+      resetDuelArenaState();
+      toast('Вы присоединились к дуэли!');
+      render();
+    };
+
+    $$('[data-daccept]', root).forEach(b => b.onclick = async () => {
+      b.disabled = true; b.textContent = '…';
+      const res = await Store.acceptDuel(b.dataset.daccept);
+      if (!res.ok) { toast(res.error, 4500); render(); return; }
+      ui.activeDuel = res.duel;
+      resetDuelArenaState();
+      toast('Вызов принят! Нажмите «Начать мой ход».');
+      render();
+    });
+    $$('[data-dopen]', root).forEach(b => b.onclick = async () => {
+      const res = await Store.getDuelDetail(b.dataset.dopen);
+      if (!res.ok) { toast(res.error, 4500); return; }
+      ui.activeDuel = res.duel;
+      resetDuelArenaState();
+      render();
+    });
+    $$('[data-dcancel]', root).forEach(b => b.onclick = async () => {
+      if (!confirm('Отменить этот вызов?')) return;
+      const res = await Store.cancelDuel(b.dataset.dcancel);
+      if (!res.ok) toast(res.error, 4500);
+      else { toast('Вызов отменён'); render(); }
+    });
   }
 
   // =========================================================
@@ -4462,6 +5304,12 @@
         if (currentView === 'dashboard') render();
       });
     }
+    if (Store.onDuelsChange) {
+      Store.onDuelsChange(() => {
+        updateDuelsBadge();
+        if (currentView === 'duels' && !ui.duelPlaying) render();
+      });
+    }
     if (Store.onFeedbackChange) {
       Store.onFeedbackChange(() => {
         updateFeedbackBadges();
@@ -4580,6 +5428,7 @@
     if (Store.isAuthenticated()) {
       startOnlineHeartbeat();
       if (Store.refreshDailyChallenge) Store.refreshDailyChallenge().catch(() => {});
+      if (Store.refreshDuelsOverview) Store.refreshDuelsOverview(true).catch(() => {});
     }
     render();
   }

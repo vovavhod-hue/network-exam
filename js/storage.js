@@ -377,6 +377,11 @@
   let dailyPromise = null;
   let dailyLoading = false;
   let dailyError = '';
+  const EMPTY_DUEL_STATS = { rating: 1000, peakRating: 1000, wins: 0, losses: 0, draws: 0, streak: 0, bestStreak: 0 };
+  let duelsOverview = { myStats: Object.assign({}, EMPTY_DUEL_STATS), openCount: 0, openDuels: [], myDuels: [], leaderboard: [] };
+  let duelsPromise = null;
+  let duelsLoading = false;
+  let duelsError = '';
   let authEpoch = 0;
   let syncTimer = null;
   let syncInFlight = false;
@@ -391,6 +396,11 @@
   let chatListeners = [];
   let chatMetaListeners = [];
   let dailyListeners = [];
+  let duelsListeners = [];
+
+  function notifyDuels() {
+    duelsListeners.forEach(fn => { try { fn(); } catch (e) {} });
+  }
 
   function notifyChatMeta() {
     chatMetaListeners.forEach(fn => { try { fn(); } catch (e) {} });
@@ -652,6 +662,7 @@
       refreshMyFeedback().catch(() => {});
       pingOnline().catch(() => {});
       refreshChatMeta().catch(() => {});
+      refreshDuelsOverview(true).catch(() => {});
     }, 250);
     return currentUser;
   }
@@ -974,6 +985,10 @@
     dailyPromise = null;
     dailyLoading = false;
     dailyError = '';
+    duelsOverview = { myStats: Object.assign({}, EMPTY_DUEL_STATS), openCount: 0, openDuels: [], myDuels: [], leaderboard: [] };
+    duelsPromise = null;
+    duelsLoading = false;
+    duelsError = '';
     if (sb) {
       // Локальный выход с ограничением по времени + гарантированная очистка токена
       try { await Promise.race([sb.auth.signOut({ scope: 'local' }), sleep(1200)]); } catch (e) {}
@@ -2013,6 +2028,221 @@
     return { ok: true, score: newScore, keptBest: false };
   }
 
+  // ===== Duels & Elo Rating API (server-timed, atomic Elo in Postgres) =====
+  function getDuelRankTier(rating) {
+    const r = Number(rating) || 1000;
+    if (r >= 1500) return { id: 'legend', icon: '👑', label: 'Легенда', color: '#7c3aed' };
+    if (r >= 1350) return { id: 'diamond', icon: '🔷', label: 'Алмаз', color: '#2563eb' };
+    if (r >= 1200) return { id: 'platinum', icon: '💎', label: 'Платина', color: '#0891b2' };
+    if (r >= 1050) return { id: 'gold', icon: '🥇', label: 'Золото', color: '#ca8a04' };
+    if (r >= 900) return { id: 'silver', icon: '🥈', label: 'Серебро', color: '#64748b' };
+    return { id: 'bronze', icon: '🥉', label: 'Бронза', color: '#b45309' };
+  }
+
+  function buildDuelSubnetProblem(seed) {
+    const sr = { s: hashDaySeed(`net-exam-duel:${seed || 'default'}`) };
+    const prefixes = [25, 26, 27, 28, 29, 30, 21, 22, 23];
+    const prefix = prefixes[Math.floor(seededRand(sr) * prefixes.length)];
+    let ipInt;
+    if (prefix >= 24) {
+      const o2 = 1 + Math.floor(seededRand(sr) * 250);
+      const o3 = 1 + Math.floor(seededRand(sr) * 253);
+      ipInt = ((192 << 24) | (168 << 16) | (o2 << 8) | o3) >>> 0;
+    } else {
+      const o2 = 16 + Math.floor(seededRand(sr) * 16);
+      const o3 = 1 + Math.floor(seededRand(sr) * 253);
+      const o4 = 1 + Math.floor(seededRand(sr) * 253);
+      ipInt = ((172 << 24) | (o2 << 16) | (o3 << 8) | o4) >>> 0;
+    }
+    const maskInt = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    const netInt = (ipInt & maskInt) >>> 0;
+    const size = Math.pow(2, 32 - prefix);
+    const bcastInt = (netInt + size - 1) >>> 0;
+    const toStr = v => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255].join('.');
+    return {
+      id: `duel-subnet-${seed}`,
+      ip: toStr(ipInt),
+      prefix,
+      hard: prefix < 24,
+      mask: toStr(maskInt),
+      net: toStr(netInt),
+      first: toStr((netInt + 1) >>> 0),
+      last: toStr((bcastInt - 1) >>> 0),
+      broadcast: toStr(bcastInt),
+      size,
+      usableHosts: size - 2
+    };
+  }
+
+  function mapDuelSide(s) {
+    if (!s || typeof s !== 'object') return null;
+    return {
+      name: censorNickname(s.name || 'Игрок'),
+      avatarUrl: sanitizeAvatarUrl(s.avatar_url),
+      rating: Number(s.rating) || 1000,
+      eloDelta: s.elo_delta === null || s.elo_delta === undefined ? null : Number(s.elo_delta),
+      isMe: !!s.is_me,
+      started: !!s.started,
+      startedAt: s.started_at || null,
+      submitted: !!s.submitted,
+      score: s.score === null || s.score === undefined ? null : Number(s.score),
+      solved: s.solved === null || s.solved === undefined ? null : !!s.solved,
+      timeMs: s.time_ms === null || s.time_ms === undefined ? null : Number(s.time_ms),
+      summary: s.summary || ''
+    };
+  }
+
+  function mapDuel(d) {
+    if (!d || typeof d !== 'object') return null;
+    return {
+      id: d.id,
+      roomCode: d.room_code || null,
+      mode: d.mode || 'subnet',
+      challengeKey: d.challenge_key || '',
+      seed: d.seed || '',
+      isPrivate: !!d.is_private,
+      status: d.status || 'waiting',
+      mySide: d.my_side || null,
+      winnerSide: d.winner_side || null,
+      createdAt: d.created_at || null,
+      acceptedAt: d.accepted_at || null,
+      finishedAt: d.finished_at || null,
+      expiresAt: d.expires_at || null,
+      challenger: mapDuelSide(d.challenger),
+      opponent: mapDuelSide(d.opponent)
+    };
+  }
+
+  async function refreshDuelsOverview(silent = false) {
+    if (!sb || !currentUser) {
+      duelsOverview = { myStats: Object.assign({}, EMPTY_DUEL_STATS), openCount: 0, openDuels: [], myDuels: [], leaderboard: [] };
+      return duelsOverview;
+    }
+    if (duelsPromise) return duelsPromise;
+    const myEpoch = authEpoch;
+    if (!silent) {
+      duelsLoading = true;
+      duelsError = '';
+      notifyDuels();
+    }
+    duelsPromise = (async () => {
+      const res = await restFetch('rpc/get_duels_overview', {
+        method: 'POST',
+        body: '{}'
+      }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут загрузки дуэлей.'
+      });
+      if (!res.ok) throw new Error(parseRestError(res, 'Ошибка загрузки дуэлей'));
+      const b = tryParseJson(res.text) || {};
+      if (myEpoch !== authEpoch || !currentUser) return duelsOverview;
+      const ms = b.my_stats || {};
+      duelsOverview = {
+        myStats: {
+          rating: Number(ms.rating) || 1000,
+          peakRating: Number(ms.peak_rating) || 1000,
+          wins: Number(ms.wins) || 0,
+          losses: Number(ms.losses) || 0,
+          draws: Number(ms.draws) || 0,
+          streak: Number(ms.streak) || 0,
+          bestStreak: Number(ms.best_streak) || 0
+        },
+        openCount: Number(b.open_count) || 0,
+        openDuels: Array.isArray(b.open_duels) ? b.open_duels.map(mapDuel).filter(Boolean) : [],
+        myDuels: Array.isArray(b.my_duels) ? b.my_duels.map(mapDuel).filter(Boolean) : [],
+        leaderboard: Array.isArray(b.leaderboard) ? b.leaderboard.map(r => ({
+          rank: Number(r.rank) || 0,
+          displayName: censorNickname(r.display_name || 'Игрок'),
+          avatarUrl: sanitizeAvatarUrl(r.avatar_url),
+          isMe: !!r.is_me,
+          rating: Number(r.rating) || 1000,
+          peakRating: Number(r.peak_rating) || 1000,
+          wins: Number(r.wins) || 0,
+          losses: Number(r.losses) || 0,
+          draws: Number(r.draws) || 0,
+          streak: Number(r.streak) || 0,
+          bestStreak: Number(r.best_streak) || 0
+        })) : []
+      };
+      duelsError = '';
+      return duelsOverview;
+    })();
+    try {
+      return await duelsPromise;
+    } catch (err) {
+      if (myEpoch === authEpoch && !silent) duelsError = err && err.message ? err.message : 'Ошибка загрузки дуэлей.';
+      throw err;
+    } finally {
+      duelsPromise = null;
+      duelsLoading = false;
+      notifyDuels();
+    }
+  }
+
+  async function callDuelRpc(fnName, body, fallbackErr) {
+    if (!sb || !currentUser) return { ok: false, error: 'Сначала войдите в профиль.' };
+    let res;
+    try {
+      res = await restFetch(`rpc/${fnName}`, {
+        method: 'POST',
+        body: JSON.stringify(body || {})
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут запроса дуэли.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, fallbackErr) };
+    const data = tryParseJson(res.text);
+    return { ok: true, duel: data && data.id ? mapDuel(data) : null, raw: data };
+  }
+
+  async function createDuel(mode, isPrivate) {
+    const res = await callDuelRpc('create_duel', { p_mode: mode || 'mix', p_is_private: !!isPrivate }, 'Не удалось создать дуэль');
+    if (res.ok) refreshDuelsOverview(true).catch(() => {});
+    return res;
+  }
+
+  async function acceptDuel(duelId) {
+    const res = await callDuelRpc('accept_duel', { p_duel_id: duelId }, 'Не удалось принять дуэль');
+    if (res.ok) refreshDuelsOverview(true).catch(() => {});
+    return res;
+  }
+
+  async function joinDuelByCode(code) {
+    const res = await callDuelRpc('join_duel_by_code', { p_code: String(code || '').trim().toUpperCase() }, 'Не удалось найти дуэль по коду');
+    if (res.ok) refreshDuelsOverview(true).catch(() => {});
+    return res;
+  }
+
+  async function startDuelAttempt(duelId) {
+    return callDuelRpc('start_duel_attempt', { p_duel_id: duelId }, 'Не удалось начать дуэль');
+  }
+
+  async function submitDuelAttempt(duelId, score, solved, summary) {
+    const res = await callDuelRpc('submit_duel_attempt', {
+      p_duel_id: duelId,
+      p_score: Math.max(0, Math.min(100, Math.round(Number(score) || 0))),
+      p_solved: !!solved,
+      p_summary: String(summary || '').slice(0, 240)
+    }, 'Не удалось отправить результат');
+    if (res.ok) refreshDuelsOverview(true).catch(() => {});
+    return res;
+  }
+
+  async function cancelDuel(duelId) {
+    const res = await callDuelRpc('cancel_duel', { p_duel_id: duelId }, 'Не удалось отменить дуэль');
+    if (res.ok) refreshDuelsOverview(true).catch(() => {});
+    return res;
+  }
+
+  async function getDuelDetail(duelId) {
+    return callDuelRpc('get_duel_detail', { p_duel_id: duelId }, 'Не удалось загрузить дуэль');
+  }
+
   // ===== Leaderboard API (server-side SECURITY DEFINER RPC, zero PII leak) =====
   async function refreshLeaderboard() {
     if (!sb || !currentUser) {
@@ -2299,6 +2529,21 @@
     refreshDailyChallenge,
     submitDailyChallenge,
     onDailyChange: fn => { dailyListeners.push(fn); },
+    // Duels & Elo Rating
+    getDuelRankTier,
+    buildDuelSubnetProblem,
+    getDuelsOverview: () => duelsOverview,
+    isDuelsLoading: () => duelsLoading,
+    getDuelsError: () => duelsError,
+    refreshDuelsOverview,
+    createDuel,
+    acceptDuel,
+    joinDuelByCode,
+    startDuelAttempt,
+    submitDuelAttempt,
+    cancelDuel,
+    getDuelDetail,
+    onDuelsChange: fn => { duelsListeners.push(fn); },
     // Achievements
     computeAchievementsFor,
     // Leaderboard & nickname filter

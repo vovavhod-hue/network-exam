@@ -3347,3 +3347,241 @@ table.data-table tbody tr:hover td {
   background: var(--warning-soft);
   font-size: 13px;
 }
+
+/* ===== v15: Duels Arena & Elo Rating ===== */
+.duel-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.duel-elo-badge {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.duel-elo-icon {
+  width: 58px;
+  height: 58px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  font-size: 30px;
+  background: var(--surface-2);
+  border: 2px solid var(--primary-border);
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.14);
+}
+
+.duel-elo-num {
+  font-family: var(--font-mono);
+  font-size: 28px;
+  font-weight: 800;
+  line-height: 1.05;
+}
+
+.duel-stat-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.duel-stat-pill {
+  padding: 8px 12px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12.5px;
+  text-align: center;
+  min-width: 72px;
+}
+
+.duel-stat-pill strong {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 15px;
+}
+
+.duel-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.duel-mode-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s, background 0.14s, transform 0.1s;
+}
+
+.duel-mode-btn:hover {
+  border-color: var(--primary-border);
+  transform: translateY(-1px);
+}
+
+.duel-mode-btn.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.duel-mode-btn strong {
+  font-size: 13.5px;
+}
+
+.duel-mode-btn span {
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+
+.duel-lobby-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.duel-lobby-card.is-finished.win {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+}
+
+.duel-lobby-card.is-finished.loss {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.duel-vs-header {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 14px;
+}
+
+.duel-player-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.duel-player-box.right {
+  flex-direction: row-reverse;
+  text-align: right;
+}
+
+.duel-player-box.winner {
+  border-color: var(--success);
+  background: var(--success-soft);
+}
+
+.duel-player-info {
+  min-width: 0;
+}
+
+.duel-player-info strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.duel-vs-badge {
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 900;
+  color: var(--primary);
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 1.5px solid var(--primary-border);
+  background: var(--primary-soft);
+}
+
+.duel-timer-pill {
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 800;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1.5px solid var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.duel-code-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--radius-xs);
+  border: 1px dashed var(--primary);
+  background: var(--primary-soft);
+  font-family: var(--font-mono);
+  font-weight: 800;
+  font-size: 15px;
+  letter-spacing: 0.12em;
+}
+
+.duel-result-banner {
+  padding: 18px 20px;
+  border-radius: var(--radius-sm);
+  text-align: center;
+  border: 1.5px solid var(--border);
+}
+
+.duel-result-banner.win {
+  border-color: var(--success);
+  background: var(--success-soft);
+}
+
+.duel-result-banner.loss {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.duel-result-banner.draw {
+  border-color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.duel-result-banner h2 {
+  margin: 0 0 6px;
+  font-size: 22px;
+}
+
+.elo-delta-pos { color: var(--success); font-weight: 800; font-family: var(--font-mono); }
+.elo-delta-neg { color: var(--danger); font-weight: 800; font-family: var(--font-mono); }
+.elo-delta-zero { color: var(--text-soft); font-weight: 700; font-family: var(--font-mono); }
+
+@media (max-width: 680px) {
+  .duel-vs-header {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .duel-player-box.right {
+    flex-direction: row;
+    text-align: left;
+  }
+  .duel-vs-badge {
+    justify-self: center;
+  }
+}
