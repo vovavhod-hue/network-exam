@@ -47,11 +47,13 @@
     dashboard: { title: 'Дашборд готовности', sub: 'Честная оценка по 22 билетам (суть ответов) и 6 практическим задачам' },
     exam: { title: 'Экзаменационный билет (2 + 1)', sub: '2 развёрнутых вопроса по сути + 1 практическая задача — как на реальном экзамене' },
     theory: { title: 'Экзаменационные билеты (22)', sub: 'Потренируйте письменный ответ с автопроверкой сути по каждому вопросу' },
-    practice: { title: 'Практикум: подсети и VLSM', sub: '6 официальных задач + генератор бесконечных тренировок с проверкой' },
+    practice: { title: 'Практикум: подсети и VLSM', sub: '6 официальных задач + 8 авторских + блиц IP/CIDR + генератор' },
     cli: { title: 'CLI-тренажёр (Cisco IOS)', sub: 'Пошаговая сборка и ручной ввод команд для Q7, Q8, Q11, Q14, Q15, Q18, Q19' },
     flashcards: { title: 'Карточки для запоминания', sub: '49 быстрых карточек: порты, OSI, AD, STP, формулы и команды' },
     cheatsheet: { title: 'Шпаргалка к экзамену', sub: 'Компактные сводные таблицы (удобно распечатать или сохранить в PDF)' },
     leaderboard: { title: 'Таблица лидеров', sub: 'Рейтинг участников по общей готовности — первому месту достаётся корона' },
+    chat: { title: 'Общий чат', sub: 'Живое общение всех участников — задавайте вопросы и помогайте друг другу' },
+    reviews: { title: 'Отзывы о сайте', sub: 'Оценка и впечатления участников — администратор может модерировать отзывы' },
     quiz: { title: 'Тест-разминка (опционально)', sub: 'На экзамене теста нет — используйте для быстрой проверки терминов и портов' },
     profile: { title: 'Мой профиль и статистика', sub: 'Личная успеваемость, история билетов, смена пароля и резервная копия прогресса' },
     admin: { title: 'Панель администратора', sub: 'Просмотр пользователей, их готовности, статистики и управление аккаунтами' }
@@ -145,8 +147,33 @@
     fbFilter: 'all',
     fbModalOpen: false,
     fbDraftCat: 'question',
-    fbDraftMsg: ''
+    fbDraftMsg: '',
+    // Reviews & Chat
+    revDraftRating: 5,
+    revDraftText: '',
+    chatDraft: '',
+    chatPollId: null,
+    // Blitz IP/CIDR trainer
+    blitzActive: false,
+    blitzHard: false,
+    blitzProblem: null,
+    blitzAns: { mask: '', net: '', first: '', last: '', broadcast: '', hosts: '', result: null, showSolution: false }
   };
+
+  function stopChatPolling() {
+    if (ui.chatPollId) {
+      clearInterval(ui.chatPollId);
+      ui.chatPollId = null;
+    }
+  }
+
+  function startChatPolling() {
+    stopChatPolling();
+    ui.chatPollId = setInterval(() => {
+      if (currentView !== 'chat' || document.visibilityState !== 'visible' || !Store.isAuthenticated()) return;
+      Store.refreshChat(true).catch(() => {});
+    }, 12000);
+  }
 
   const FB_CAT_LABELS = {
     bug: 'Ошибка / баг',
@@ -339,12 +366,18 @@
 
   function resetEphemeralUserState() {
     stopExamTimer();
+    stopChatPolling();
     if (window.VoiceDictation) VoiceDictation.stop();
     ui.quizSession = null;
     ui.theoryExpanded = new Set();
     ui.theoryRevealed = new Set();
     ui.theoryEssence = {};
     ui.randomProblem = null;
+    ui.blitzActive = false;
+    ui.blitzProblem = null;
+    ui.chatDraft = '';
+    ui.revDraftText = '';
+    ui.revDraftRating = 5;
     resetPracticeFormState();
     ui.exam = null;
     ui.adminExpandedKey = null;
@@ -578,6 +611,7 @@
       return;
     }
     if (window.VoiceDictation) VoiceDictation.stop();
+    if (view !== 'chat') stopChatPolling();
     currentView = view;
     $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.view === view));
     $('#pageTitle').textContent = VIEW_META[view].title;
@@ -599,6 +633,21 @@
       Store.refreshLeaderboard()
         .then(() => { if (currentView === 'leaderboard') render(); })
         .catch(() => { if (currentView === 'leaderboard') render(); });
+    }
+    if (view === 'reviews' && Store.refreshReviews) {
+      Store.refreshReviews()
+        .then(() => { if (currentView === 'reviews') render(); })
+        .catch(() => { if (currentView === 'reviews') render(); });
+    }
+    if (view === 'chat' && Store.refreshChat) {
+      startChatPolling();
+      Store.refreshChat(false)
+        .then(() => {
+          if (currentView === 'chat') {
+            updateChatListDom(true);
+          }
+        })
+        .catch(() => {});
     }
   }
 
@@ -735,6 +784,8 @@
     else if (currentView === 'flashcards') renderFlashcards(root);
     else if (currentView === 'cheatsheet') renderCheatsheet(root);
     else if (currentView === 'leaderboard') renderLeaderboard(root);
+    else if (currentView === 'chat') renderChat(root);
+    else if (currentView === 'reviews') renderReviews(root);
     else if (currentView === 'exam') renderExam(root);
     else if (currentView === 'profile') renderProfile(root);
     else if (currentView === 'admin') {
@@ -1458,9 +1509,18 @@
     ui.vlsmState = { rows: [{},{},{}], result: null, showHint: false, showSolution: false };
   }
 
+  function allPracticeProblems() {
+    return [...(PRACTICAL_DATA.problems || []), ...(PRACTICAL_DATA.customProblems || [])];
+  }
+
+  function resetBlitzForm(newProblem) {
+    ui.blitzProblem = newProblem || SubnetEngine.generateBlitzProblem(ui.blitzHard);
+    ui.blitzAns = { mask: '', net: '', first: '', last: '', broadcast: '', hosts: '', result: null, showSolution: false };
+  }
+
   function getActiveProblem() {
     if (ui.randomProblem) return ui.randomProblem;
-    return PRACTICAL_DATA.problems.find(p => p.id === ui.practiceId) || PRACTICAL_DATA.problems[0];
+    return allPracticeProblems().find(p => p.id === ui.practiceId) || PRACTICAL_DATA.problems[0];
   }
 
   function renderBitsBarHtml(cls, maskStr) {
@@ -1516,22 +1576,110 @@
   function renderPractice(root) {
     const state = Store.get();
     const prob = getActiveProblem();
+    const customList = PRACTICAL_DATA.customProblems || [];
+    const customSolvedCnt = customList.filter(p => state.practicalSolved[p.id] && state.practicalSolved[p.id].solved).length;
 
     const tabsHtml = PRACTICAL_DATA.problems.map(p => {
-      const active = !ui.randomProblem && ui.practiceId === p.id;
+      const active = !ui.blitzActive && !ui.randomProblem && ui.practiceId === p.id;
       const solved = state.practicalSolved[p.id] && state.practicalSolved[p.id].solved;
       return `<button class="tab-btn ${active ? 'active' : ''} ${solved ? 'solved' : ''}" data-prob="${p.id}">П${p.num} · ${p.type === 'classful' ? 'Класс' : 'VLSM'}</button>`;
     }).join('');
 
+    const customTabsHtml = customList.map(p => {
+      const active = !ui.blitzActive && !ui.randomProblem && ui.practiceId === p.id;
+      const solved = state.practicalSolved[p.id] && state.practicalSolved[p.id].solved;
+      return `<button class="tab-btn custom-task ${active ? 'active' : ''} ${solved ? 'solved' : ''}" data-prob="${p.id}">П${p.num} · ${p.type === 'classful' ? 'Класс' : 'VLSM'}</button>`;
+    }).join('');
+
     let bodyHtml = '';
-    if (prob.type === 'classful') {
+    if (ui.blitzActive) {
+      if (!ui.blitzProblem) resetBlitzForm();
+      const bp = ui.blitzProblem;
+      const ba = ui.blitzAns;
+      const fs = ba.result ? ba.result.fieldStatus : {};
+      bodyHtml = `
+        <div class="stack-16">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div class="row-wrap" style="gap:6px">
+              <span class="chip amber">⚡ Блиц IP/CIDR</span>
+              <span class="chip">Решено блиц-задач: ${state.blitzSubnetCount || 0}</span>
+            </div>
+            <div class="row-wrap" style="gap:6px">
+              <button class="btn btn-sm ${!ui.blitzHard ? 'btn-primary' : ''}" id="blitzEasyBtn">Базовый (/24–/30)</button>
+              <button class="btn btn-sm ${ui.blitzHard ? 'btn-primary' : ''}" id="blitzHardBtn">Сложный (/17–/30)</button>
+            </div>
+          </div>
+
+          <div class="blitz-target">
+            <div>
+              <div class="text-sm text-soft mb-4">Определите все параметры подсети для узла:</div>
+              <div class="blitz-target-ip">${esc(bp.ip)}/${bp.prefix}</div>
+            </div>
+            <button class="btn btn-sm" id="blitzNewBtn">🎲 Новый адрес</button>
+          </div>
+
+          <div class="grid-3">
+            <div class="field">
+              <label for="bzMask">Маска (напр. 255.255.255.192)</label>
+              <input id="bzMask" class="input mono ${fs.mask || ''}" placeholder="255.255..." value="${esc(ba.mask)}" />
+            </div>
+            <div class="field">
+              <label for="bzNet">Адрес сети</label>
+              <input id="bzNet" class="input mono ${fs.net || ''}" placeholder="x.x.x.x" value="${esc(ba.net)}" />
+            </div>
+            <div class="field">
+              <label for="bzHosts">Доступных хостов (2^H − 2)</label>
+              <input id="bzHosts" type="number" class="input mono ${fs.hosts || ''}" placeholder="напр. 62" value="${esc(ba.hosts)}" />
+            </div>
+            <div class="field">
+              <label for="bzFirst">Первый хост</label>
+              <input id="bzFirst" class="input mono ${fs.first || ''}" placeholder="x.x.x.x" value="${esc(ba.first)}" />
+            </div>
+            <div class="field">
+              <label for="bzLast">Последний хост</label>
+              <input id="bzLast" class="input mono ${fs.last || ''}" placeholder="x.x.x.x" value="${esc(ba.last)}" />
+            </div>
+            <div class="field">
+              <label for="bzBcast">Broadcast</label>
+              <input id="bzBcast" class="input mono ${fs.broadcast || ''}" placeholder="x.x.x.x" value="${esc(ba.broadcast)}" />
+            </div>
+          </div>
+
+          <div class="row-wrap">
+            <button class="btn btn-primary" id="blitzCheckBtn">Проверить</button>
+            <button class="btn" id="blitzSolBtn">${ba.showSolution ? 'Скрыть разбор' : 'Пошаговый разбор'}</button>
+            <button class="btn btn-ghost" id="blitzNextBtn">Следующий пример →</button>
+          </div>
+
+          ${ba.result ? `
+            <div class="result-box ${ba.result.ok ? 'ok' : 'err'}">
+              <strong>${ba.result.ok ? '✓ Идеально! Все 6 параметров подсети найдены верно.' : '✗ Проверьте подсвеченные поля:'}</strong>
+              ${ba.result.msgs.length ? `<ul>${ba.result.msgs.map(m => `<li>${esc(m)}</li>`).join('')}</ul>` : ''}
+            </div>
+          ` : ''}
+
+          ${ba.showSolution ? `
+            <div class="result-box warn">
+              <strong>Разбор ${esc(bp.ip)}/${bp.prefix} через «магический шаг»:</strong>
+              <ul>
+                <li>1. Префикс <code>/${bp.prefix}</code> → маска <code>${bp.mask}</code> (под хосты <code>H = 32 − ${bp.prefix} = ${32 - bp.prefix}</code> бит).</li>
+                <li>2. Интересный октет — <b>#${bp.interestingOctet}</b> (значение маски <code>${bp.maskOctet}</code>) → шаг <code>256 − ${bp.maskOctet} = ${bp.step}</code>.</li>
+                <li>3. Адрес сети (кратно шагу ${bp.step}): <code>${bp.net}</code>.</li>
+                <li>4. Broadcast (следующая сеть − 1): <code>${bp.broadcast}</code>.</li>
+                <li>5. Хосты: от <code>${bp.first}</code> до <code>${bp.last}</code> (всего <code>2^${32 - bp.prefix} − 2 = ${bp.usableHosts}</code> хостов).</li>
+              </ul>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    } else if (prob.type === 'classful') {
       const cs = ui.classfulState;
       const analysis = SubnetEngine.analyzeClassful(prob.network, prob.reqSubnets, prob.reqHosts);
       bodyHtml = `
         <div class="stack-16">
           <div class="row-wrap" style="justify-content:space-between">
             <div>
-              <span class="chip blue">${prob.isRandom ? 'Случайная тренировка' : `Официальная задача №${prob.num}`}</span>
+              <span class="chip blue">${prob.isRandom ? 'Случайная тренировка' : (prob.isCustom ? `Авторская задача №${prob.num} (доп.)` : `Официальная задача №${prob.num}`)}</span>
               <span class="chip">Классовая адресация (N + S + H = 32)</span>
             </div>
             <button class="btn btn-sm" id="btnHint">${cs.showHint ? 'Скрыть подсказку' : 'Подсказка'}</button>
@@ -1605,7 +1753,7 @@
         <div class="stack-16">
           <div class="row-wrap" style="justify-content:space-between">
             <div>
-              <span class="chip blue">${prob.isRandom ? 'Случайная тренировка' : `Официальная задача №${prob.num}`}</span>
+              <span class="chip blue">${prob.isRandom ? 'Случайная тренировка' : (prob.isCustom ? `Авторская задача №${prob.num} (доп.)` : `Официальная задача №${prob.num}`)}</span>
               <span class="chip">Бесклассовая адресация (VLSM)</span>
             </div>
             <button class="btn btn-sm" id="btnHint">${vs.showHint ? 'Скрыть подсказку' : 'Подсказка'}</button>
@@ -1659,7 +1807,7 @@
 
           ${vs.result ? `
             <div class="result-box ${vs.result.ok ? 'ok' : 'err'}">
-              <strong>${vs.result.ok ? '✓ Отлично! Все 3 подсети рассчитаны верно и без перекрытий.' : '✗ Проверьте подсвеченные поля:'}</strong>
+              <strong>${vs.result.ok ? `✓ Отлично! Все ${prob.subnets.length} подсети рассчитаны верно и без перекрытий.` : '✗ Проверьте подсвеченные поля:'}</strong>
               ${vs.result.globalErrors.length ? `<ul>${vs.result.globalErrors.map(e => `<li>${esc(e)}</li>`).join('')}</ul>` : ''}
               ${vs.result.rowResults.filter(r => r.msgs.length).map(r => `
                 <div class="mt-8"><b>Подсеть ${esc(r.label)} (${r.needed} адр.):</b><ul>${r.msgs.map(m => `<li>${esc(m)}</li>`).join('')}</ul></div>
@@ -1700,11 +1848,21 @@
     root.innerHTML = `
       <div class="stack-16">
         <div class="card">
-          <div class="row-wrap" style="justify-content:space-between">
-            <div class="tabs">${tabsHtml}</div>
-            <div class="row-wrap">
-              <button class="btn btn-sm" id="genRandClassful">🎲 Случ. классовая</button>
-              <button class="btn btn-sm" id="genRandVlsm">🎲 Случ. VLSM</button>
+          <div class="stack-12">
+            <div>
+              <div class="practice-group-label">Официальные задачи из PDF (идут в % готовности)</div>
+              <div class="row-wrap" style="justify-content:space-between">
+                <div class="tabs">${tabsHtml}</div>
+                <div class="row-wrap">
+                  <button class="btn btn-sm" id="genRandClassful">🎲 Случ. классовая</button>
+                  <button class="btn btn-sm" id="genRandVlsm">🎲 Случ. VLSM (3–4)</button>
+                  <button class="tab-btn blitz-btn ${ui.blitzActive ? 'active' : ''}" id="openBlitzBtn">⚡ Блиц IP/CIDR (${state.blitzSubnetCount || 0})</button>
+                </div>
+              </div>
+            </div>
+            <div>
+              <div class="practice-group-label">Авторские тренажёры (дополнительная практика · ${customSolvedCnt}/${customList.length})</div>
+              <div class="tabs">${customTabsHtml}</div>
             </div>
           </div>
         </div>
@@ -1713,15 +1871,53 @@
     `;
 
     $$('[data-prob]', root).forEach(b => b.onclick = () => {
+      ui.blitzActive = false;
       ui.practiceId = b.dataset.prob;
       ui.randomProblem = null;
       resetPracticeFormState();
       render();
     });
-    $('#genRandClassful').onclick = () => { ui.randomProblem = SubnetEngine.generateRandomClassful(); resetPracticeFormState(); render(); };
-    $('#genRandVlsm').onclick = () => { ui.randomProblem = SubnetEngine.generateRandomVlsm(); resetPracticeFormState(); render(); };
+    $('#genRandClassful').onclick = () => { ui.blitzActive = false; ui.randomProblem = SubnetEngine.generateRandomClassful(); resetPracticeFormState(); render(); };
+    $('#genRandVlsm').onclick = () => {
+      ui.blitzActive = false;
+      const p = SubnetEngine.generateRandomVlsm();
+      ui.randomProblem = p;
+      ui.vlsmState = { rows: p.subnets.map(() => ({})), result: null, showHint: false, showSolution: false };
+      ui.classfulState = { cls: '', impossible: false, mask: '', sBits: '', hBits: '', result: null, showHint: false, showSolution: false };
+      render();
+    };
+    $('#openBlitzBtn').onclick = () => {
+      ui.blitzActive = true;
+      if (!ui.blitzProblem) resetBlitzForm();
+      render();
+    };
 
-    if (prob.type === 'classful') {
+    if (ui.blitzActive) {
+      const ba = ui.blitzAns;
+      const bindField = (id, key) => {
+        const el = $(id, root);
+        if (el) el.oninput = e => { ba[key] = e.target.value; };
+      };
+      bindField('#bzMask', 'mask');
+      bindField('#bzNet', 'net');
+      bindField('#bzFirst', 'first');
+      bindField('#bzLast', 'last');
+      bindField('#bzBcast', 'broadcast');
+      bindField('#bzHosts', 'hosts');
+      $('#blitzEasyBtn').onclick = () => { ui.blitzHard = false; resetBlitzForm(); render(); };
+      $('#blitzHardBtn').onclick = () => { ui.blitzHard = true; resetBlitzForm(); render(); };
+      $('#blitzNewBtn').onclick = () => { resetBlitzForm(); render(); };
+      $('#blitzNextBtn').onclick = () => { resetBlitzForm(); render(); };
+      $('#blitzSolBtn').onclick = () => { ba.showSolution = !ba.showSolution; render(); };
+      $('#blitzCheckBtn').onclick = () => {
+        ba.result = SubnetEngine.checkBlitzAnswer(ui.blitzProblem, ba);
+        if (ba.result.ok) {
+          Store.incBlitzSubnet();
+          toast('Блиц решён верно! +1');
+        }
+        render();
+      };
+    } else if (prob.type === 'classful') {
       const cs = ui.classfulState;
       $('#btnHint').onclick = () => { cs.showHint = !cs.showHint; render(); };
       $('#btnToggleSolution').onclick = () => { cs.showSolution = !cs.showSolution; render(); };
@@ -1742,8 +1938,13 @@
       const vs = ui.vlsmState;
       $('#btnHint').onclick = () => { vs.showHint = !vs.showHint; render(); };
       $('#btnToggleSolution').onclick = () => { vs.showSolution = !vs.showSolution; render(); };
-      $('#btnClearVlsm').onclick = () => { vs.rows = [{},{},{}]; vs.result = null; render(); };
-      if ($('#btnNewRandV')) $('#btnNewRandV').onclick = () => { ui.randomProblem = SubnetEngine.generateRandomVlsm(); resetPracticeFormState(); render(); };
+      $('#btnClearVlsm').onclick = () => { vs.rows = prob.subnets.map(() => ({})); vs.result = null; render(); };
+      if ($('#btnNewRandV')) $('#btnNewRandV').onclick = () => {
+        const p = SubnetEngine.generateRandomVlsm();
+        ui.randomProblem = p;
+        ui.vlsmState = { rows: p.subnets.map(() => ({})), result: null, showHint: false, showSolution: false };
+        render();
+      };
       $$('[data-vr]', root).forEach(inp => inp.oninput = () => {
         const i = Number(inp.dataset.vr);
         const f = inp.dataset.vf;
@@ -1755,7 +1956,7 @@
         vs.result = SubnetEngine.checkVlsmAnswer(prob, vs.rows);
         if (!prob.isRandom) Store.markPracticalSolved(prob.id, vs.result.ok);
         else if (vs.result.ok) Store.incRandomPractical();
-        if (vs.result.ok) toast('Все 3 подсети рассчитаны верно!');
+        if (vs.result.ok) toast(`Все ${prob.subnets.length} подсети рассчитаны верно!`);
         render();
       };
     }
@@ -2877,6 +3078,318 @@
   }
 
   // =========================================================
+  // 9c. COMMUNITY CHAT
+  // =========================================================
+  function renderChatMessagesHtml() {
+    const msgs = Store.getChatMessages ? Store.getChatMessages() : [];
+    const loading = Store.isChatLoading ? Store.isChatLoading() : false;
+    const err = Store.getChatError ? Store.getChatError() : '';
+    const isAdminFlag = Store.isAdmin();
+
+    if (!msgs.length) {
+      if (loading) return '<div class="empty-state">Загрузка сообщений…</div>';
+      if (err) return `<div class="result-box bad">${esc(err)}</div>`;
+      return '<div class="empty-state">В чате пока тихо — напишите первое сообщение!</div>';
+    }
+    return msgs.map(m => {
+      const name = safeDisplayName(m.authorName);
+      const canDel = m.isMine || isAdminFlag;
+      return `
+        <div class="chat-msg ${m.isMine ? 'mine' : ''}">
+          ${renderAvatarHtml(name, m.authorAvatar, m.authorIsAdmin ? 'admin' : '')}
+          <div class="chat-bubble">
+            <div class="chat-bubble-meta">
+              <strong>${esc(name)}</strong>
+              ${m.authorIsAdmin ? '<span class="chip amber" style="padding:1px 6px;font-size:10px">Админ</span>' : ''}
+              <span>${esc(fmtDate(m.createdAt))}</span>
+              ${canDel ? `<button type="button" class="chat-del-btn" data-chat-del="${esc(m.id)}" title="Удалить сообщение" aria-label="Удалить">✕</button>` : ''}
+            </div>
+            <div class="chat-bubble-text">${esc(m.message)}</div>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function updateChatListDom(forceScrollBottom = false) {
+    const box = $('#chatMessagesBox');
+    if (!box) return;
+    const wasNearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 80;
+    box.innerHTML = renderChatMessagesHtml();
+    $$('[data-chat-del]', box).forEach(btn => btn.onclick = async () => {
+      const id = btn.dataset.chatDel;
+      if (!confirm('Удалить это сообщение?')) return;
+      const res = await Store.deleteChatMessage(id);
+      if (!res.ok) toast(res.error, 4500);
+      else updateChatListDom(false);
+    });
+    const cnt = $('#chatCountLabel');
+    if (cnt) cnt.textContent = `Сообщений: ${(Store.getChatMessages ? Store.getChatMessages().length : 0)}`;
+    if (forceScrollBottom || wasNearBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function renderChat(root) {
+    const msgs = Store.getChatMessages ? Store.getChatMessages() : [];
+    root.innerHTML = `
+      <div class="card chat-shell">
+        <div class="chat-head">
+          <div>
+            <strong style="font-size:15px">Общий чат участников</strong>
+            <div class="text-sm text-soft" id="chatCountLabel">Сообщений: ${msgs.length}</div>
+          </div>
+          <div class="row-wrap" style="gap:6px">
+            <span class="text-sm text-soft">Автообновление: каждые 12 сек</span>
+            <button type="button" class="btn btn-sm" id="chatRefreshBtn">Обновить</button>
+          </div>
+        </div>
+        <div class="chat-messages" id="chatMessagesBox">${renderChatMessagesHtml()}</div>
+        <form class="chat-composer" id="chatForm">
+          <div class="chat-composer-row">
+            <textarea id="chatInput" class="textarea" maxlength="600" placeholder="Напишите сообщение… (Enter — отправить, Shift+Enter — новая строка)">${esc(ui.chatDraft)}</textarea>
+            <button type="submit" class="btn btn-primary" id="chatSendBtn">Отправить</button>
+          </div>
+          <div class="row-wrap" style="justify-content:space-between">
+            <span class="text-sm text-soft">Писать могут все участники${Store.isAdmin() ? ' · вы можете удалять любые сообщения' : ''}</span>
+            <span class="text-sm text-soft mono" id="chatCharCount">${ui.chatDraft.length}/600</span>
+          </div>
+        </form>
+      </div>
+    `;
+
+    updateChatListDom(true);
+    $('#chatRefreshBtn').onclick = async () => {
+      const b = $('#chatRefreshBtn');
+      b.disabled = true;
+      b.textContent = 'Обновляем…';
+      try {
+        await Store.refreshChat(false);
+      } catch (e) {
+        toast(e && e.message ? e.message : 'Ошибка обновления чата', 4500);
+      }
+      if (currentView === 'chat') {
+        updateChatListDom(true);
+        const b2 = $('#chatRefreshBtn');
+        if (b2) { b2.disabled = false; b2.textContent = 'Обновить'; }
+      }
+    };
+
+    const inp = $('#chatInput');
+    inp.oninput = () => {
+      ui.chatDraft = inp.value;
+      const cc = $('#chatCharCount');
+      if (cc) cc.textContent = `${ui.chatDraft.length}/600`;
+    };
+    inp.onkeydown = e => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        $('#chatForm').requestSubmit();
+      }
+    };
+    $('#chatForm').onsubmit = async e => {
+      e.preventDefault();
+      const text = inp.value.trim();
+      if (!text) return;
+      const btn = $('#chatSendBtn');
+      if (btn) { btn.disabled = true; btn.textContent = '…'; }
+      const res = await Store.sendChatMessage(text);
+      if (btn) { btn.disabled = false; btn.textContent = 'Отправить'; }
+      if (!res.ok) { toast(res.error, 4500); return; }
+      ui.chatDraft = '';
+      inp.value = '';
+      const cc = $('#chatCharCount');
+      if (cc) cc.textContent = '0/600';
+      updateChatListDom(true);
+    };
+  }
+
+  // =========================================================
+  // 9d. PUBLIC REVIEWS
+  // =========================================================
+  function starsText(n) {
+    const v = Math.max(0, Math.min(5, Math.round(n || 0)));
+    return '★'.repeat(v) + '☆'.repeat(5 - v);
+  }
+
+  function renderReviewsListHtml() {
+    const items = Store.getReviews ? Store.getReviews() : [];
+    const loading = Store.isReviewsLoading ? Store.isReviewsLoading() : false;
+    const err = Store.getReviewsError ? Store.getReviewsError() : '';
+    const isAdminFlag = Store.isAdmin();
+
+    if (!items.length) {
+      if (loading) return '<div class="empty-state">Загрузка отзывов…</div>';
+      if (err) return `<div class="result-box bad">${esc(err)}</div>`;
+      return '<div class="empty-state">Отзывов пока нет — станьте первым!</div>';
+    }
+    return `
+      <div class="stack-12">
+        ${items.map(r => {
+          const name = safeDisplayName(r.authorName);
+          const canDel = r.isMine || isAdminFlag;
+          return `
+            <div class="review-card">
+              <div class="review-head">
+                <div class="review-author">
+                  ${renderAvatarHtml(name, r.authorAvatar, r.authorIsAdmin ? 'admin' : '')}
+                  <div>
+                    <div class="row-wrap" style="gap:6px">
+                      <b>${esc(name)}</b>
+                      ${r.isMine ? '<span class="chip blue">Вы</span>' : ''}
+                      ${r.authorIsAdmin ? '<span class="chip amber">Админ</span>' : ''}
+                    </div>
+                    <div class="text-sm text-soft">${esc(fmtDate(r.createdAt))}</div>
+                  </div>
+                </div>
+                <div class="row-wrap" style="gap:10px">
+                  <span class="reviews-stars" title="${r.rating} из 5">${starsText(r.rating)}</span>
+                  ${canDel ? `<button type="button" class="btn btn-sm btn-danger" data-rev-del="${esc(r.id)}">Удалить</button>` : ''}
+                </div>
+              </div>
+              <div class="review-text">${esc(r.text)}</div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  function renderReviewsSummaryHtml() {
+    const items = Store.getReviews ? Store.getReviews() : [];
+    const total = items.length;
+    const avg = total ? (items.reduce((s, r) => s + r.rating, 0) / total) : 0;
+    const ratingLabels = { 5: '5', 4: '4', 3: '3', 2: '2', 1: '1' };
+    return `
+      <div class="reviews-summary">
+        <div class="reviews-avg-box">
+          <div class="reviews-avg-num">${total ? avg.toFixed(1) : '—'}</div>
+          <div class="reviews-stars lg">${starsText(Math.round(avg))}</div>
+          <div class="text-sm text-soft mt-4">${total ? `Всего отзывов: ${total}` : 'Пока без оценок'}</div>
+        </div>
+        <div class="reviews-bars">
+          ${[5, 4, 3, 2, 1].map(star => {
+            const cnt = items.filter(r => r.rating === star).length;
+            const pct = total ? Math.round((cnt / total) * 100) : 0;
+            return `
+              <div class="reviews-bar-row">
+                <span class="mono" style="width:26px">${ratingLabels[star]}★</span>
+                <div class="progress-track"><div class="progress-fill good" style="width:${pct}%"></div></div>
+                <span class="mono text-soft" style="width:26px; text-align:right">${cnt}</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+        <button type="button" class="btn btn-sm" id="revRefreshBtn">Обновить</button>
+      </div>
+    `;
+  }
+
+  function bindReviewDeletes(container) {
+    $$('[data-rev-del]', container).forEach(btn => btn.onclick = async () => {
+      const id = btn.dataset.revDel;
+      if (!confirm('Удалить этот отзыв?')) return;
+      const res = await Store.deleteReview(id);
+      if (!res.ok) toast(res.error, 4500);
+      else {
+        toast('Отзыв удалён');
+        updateReviewsDom();
+      }
+    });
+  }
+
+  function updateReviewsDom() {
+    const sum = $('#revSummaryWrap');
+    if (sum) {
+      sum.innerHTML = renderReviewsSummaryHtml();
+      const rb = $('#revRefreshBtn');
+      if (rb) rb.onclick = handleRefreshReviews;
+    }
+    const list = $('#revListWrap');
+    if (list) {
+      list.innerHTML = renderReviewsListHtml();
+      bindReviewDeletes(list);
+    }
+  }
+
+  async function handleRefreshReviews() {
+    const b = $('#revRefreshBtn');
+    if (b) { b.disabled = true; b.textContent = 'Обновляем…'; }
+    try {
+      await Store.refreshReviews();
+      toast('Отзывы обновлены');
+    } catch (e) {
+      toast(e && e.message ? e.message : 'Ошибка загрузки отзывов', 4500);
+    }
+    if (currentView === 'reviews') updateReviewsDom();
+  }
+
+  function renderReviews(root) {
+    const starNames = { 1: 'Плохо', 2: 'Так себе', 3: 'Нормально', 4: 'Хорошо', 5: 'Отлично' };
+    root.innerHTML = `
+      <div class="stack-16">
+        <div class="card" id="revSummaryWrap">${renderReviewsSummaryHtml()}</div>
+
+        <div class="card">
+          <h3 class="card-title mb-12">Оставить отзыв</h3>
+          <form id="revForm" class="stack-12">
+            <div class="row-wrap" style="justify-content:space-between">
+              <div class="star-picker" id="revStars">
+                ${[1, 2, 3, 4, 5].map(n => `
+                  <button type="button" class="star-pick-btn ${n <= ui.revDraftRating ? 'active' : ''}" data-rev-star="${n}" aria-label="${n} из 5">★</button>
+                `).join('')}
+              </div>
+              <span class="chip amber" id="revStarLabel">${ui.revDraftRating}/5 — ${starNames[ui.revDraftRating]}</span>
+            </div>
+            <div class="field">
+              <div class="row-wrap" style="justify-content:space-between">
+                <label for="revText">Ваш отзыв</label>
+                <span class="text-sm text-soft mono" id="revCharCount">${ui.revDraftText.length}/1000</span>
+              </div>
+              <textarea id="revText" class="textarea" maxlength="1000" placeholder="Поделитесь впечатлениями: что помогло подготовиться, что стоит улучшить?" required>${esc(ui.revDraftText)}</textarea>
+            </div>
+            <div class="row-wrap" style="justify-content:space-between">
+              <span class="text-sm text-soft">Отзывы видны всем участникам${Store.isAdmin() ? ' · вы можете удалять любые отзывы' : ''}</span>
+              <button type="submit" class="btn btn-primary btn-sm" id="revSubmitBtn">Опубликовать отзыв</button>
+            </div>
+          </form>
+        </div>
+
+        <div id="revListWrap">${renderReviewsListHtml()}</div>
+      </div>
+    `;
+
+    if ($('#revRefreshBtn')) $('#revRefreshBtn').onclick = handleRefreshReviews;
+    bindReviewDeletes($('#revListWrap'));
+
+    $$('[data-rev-star]', root).forEach(btn => btn.onclick = () => {
+      ui.revDraftRating = Number(btn.dataset.revStar);
+      $$('[data-rev-star]', root).forEach(b => b.classList.toggle('active', Number(b.dataset.revStar) <= ui.revDraftRating));
+      const lbl = $('#revStarLabel');
+      if (lbl) lbl.textContent = `${ui.revDraftRating}/5 — ${starNames[ui.revDraftRating]}`;
+    });
+
+    const ta = $('#revText');
+    ta.oninput = () => {
+      ui.revDraftText = ta.value;
+      const cc = $('#revCharCount');
+      if (cc) cc.textContent = `${ui.revDraftText.length}/1000`;
+    };
+
+    $('#revForm').onsubmit = async e => {
+      e.preventDefault();
+      const btn = $('#revSubmitBtn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Публикуем…'; }
+      const res = await Store.addReview(ui.revDraftRating, ta.value);
+      if (btn) { btn.disabled = false; btn.textContent = 'Опубликовать отзыв'; }
+      if (!res.ok) { toast(res.error, 4500); return; }
+      ui.revDraftText = '';
+      ta.value = '';
+      $('#revCharCount').textContent = '0/1000';
+      toast('Спасибо за отзыв!');
+      updateReviewsDom();
+    };
+  }
+
+  // =========================================================
   // 10. ADMIN PANEL
   // =========================================================
   function renderAdmin(root) {
@@ -3251,6 +3764,16 @@
     if (Store.onLeaderboardChange) {
       Store.onLeaderboardChange(() => {
         if (currentView === 'leaderboard') render();
+      });
+    }
+    if (Store.onReviewsChange) {
+      Store.onReviewsChange(() => {
+        if (currentView === 'reviews') updateReviewsDom();
+      });
+    }
+    if (Store.onChatChange) {
+      Store.onChatChange(() => {
+        if (currentView === 'chat') updateChatListDom(false);
       });
     }
     if (Store.onFeedbackChange) {

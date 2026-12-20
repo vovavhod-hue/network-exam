@@ -450,13 +450,21 @@
       [64, 32, 16],
       [64, 32, 8],
       [32, 32, 16],
-      [32, 16, 8]
+      [32, 16, 8],
+      [128, 64, 32, 4],
+      [128, 32, 16, 4],
+      [64, 64, 32, 16],
+      [64, 32, 16, 8],
+      [64, 32, 16, 4]
     ];
     const sizes = templates[randInt(0, templates.length - 1)].slice();
     // Shuffle order in prompt so student MUST sort largest-to-smallest!
     sizes.sort(() => Math.random() - 0.5);
-    const labels = ['a', 'b', 'c'];
+    const labels = ['a', 'b', 'c', 'd'];
     const subnets = sizes.map((sz, i) => {
+      if (sz === 4) {
+        return { label: `${labels[i]}`, name: `Линк ${labels[i]} (2 хоста)`, needed: 2 };
+      }
       const minNeed = Math.floor(sz / 2) - 1;
       const maxNeed = sz - 2;
       const needed = randInt(Math.max(2, minNeed), maxNeed);
@@ -467,11 +475,100 @@
       type: 'vlsm',
       isRandom: true,
       title: `Тренировка (VLSM): ${parentIp}/24`,
-      prompt: `Разделите сеть ${parentIp}/24 на 3 разные подсети в бесклассовой адресации.`,
+      prompt: `Разделите сеть ${parentIp}/24 на ${subnets.length} разные подсети в бесклассовой адресации.`,
       parentIp,
       parentPrefix: 24,
       subnets
     };
+  }
+
+  // ===== Blitz IP/CIDR Parameter Trainer =====
+  function generateBlitzProblem(hard = false) {
+    const prefix = hard ? randInt(17, 30) : randInt(24, 30);
+    let ipInt;
+    if (prefix >= 24) {
+      const bases = [
+        [192, 168, randInt(1, 250)],
+        [172, randInt(16, 31), randInt(1, 250)],
+        [10, randInt(0, 100), randInt(1, 250)]
+      ];
+      const b = bases[randInt(0, bases.length - 1)];
+      const host = randInt(1, 254);
+      ipInt = ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | host) >>> 0;
+    } else {
+      const bases = [
+        [172, randInt(16, 31)],
+        [10, randInt(0, 200)]
+      ];
+      const b = bases[randInt(0, bases.length - 1)];
+      ipInt = ((b[0] << 24) | (b[1] << 16) | (randInt(0, 255) << 8) | randInt(1, 254)) >>> 0;
+    }
+    const maskInt = prefixToMaskInt(prefix);
+    const netInt = (ipInt & maskInt) >>> 0;
+    const size = Math.pow(2, 32 - prefix);
+    const bcastInt = (netInt + size - 1) >>> 0;
+    const firstInt = prefix === 32 ? netInt : (netInt + 1) >>> 0;
+    const lastInt = prefix === 32 ? netInt : (bcastInt - 1) >>> 0;
+    const usableHosts = prefix >= 31 ? (prefix === 32 ? 1 : 2) : size - 2;
+
+    const interestingOctetIdx = prefix >= 24 ? 3 : (prefix >= 16 ? 2 : 1);
+    const maskOctet = (maskInt >>> ((3 - interestingOctetIdx) * 8)) & 255;
+    const step = 256 - maskOctet;
+
+    return {
+      id: `blitz-${Date.now()}-${randInt(100, 999)}`,
+      ip: ipToStr(ipInt),
+      prefix,
+      hard,
+      mask: ipToStr(maskInt),
+      net: ipToStr(netInt),
+      first: ipToStr(firstInt),
+      last: ipToStr(lastInt),
+      broadcast: ipToStr(bcastInt),
+      size,
+      usableHosts,
+      interestingOctet: interestingOctetIdx + 1,
+      maskOctet,
+      step
+    };
+  }
+
+  function checkBlitzAnswer(prob, ans) {
+    const fieldStatus = { mask: null, net: null, first: null, last: null, broadcast: null, hosts: null };
+    const msgs = [];
+
+    const userPfx = maskStrToPrefix(ans.mask);
+    if (userPfx === prob.prefix) fieldStatus.mask = 'ok';
+    else {
+      fieldStatus.mask = 'err';
+      msgs.push(`Маска для /${prob.prefix} — ${prob.mask}.`);
+    }
+
+    const checks = [
+      ['net', 'Адрес сети', prob.net],
+      ['first', 'Первый хост', prob.first],
+      ['last', 'Последний хост', prob.last],
+      ['broadcast', 'Broadcast', prob.broadcast]
+    ];
+    for (const [k, label, exp] of checks) {
+      const parsed = parseIp(String(ans[k] || ''));
+      if (parsed !== null && ipToStr(parsed) === exp) fieldStatus[k] = 'ok';
+      else {
+        fieldStatus[k] = 'err';
+        msgs.push(`${label} — ${exp}.`);
+      }
+    }
+
+    const hClean = String(ans.hosts || '').replace(/\s+/g, '');
+    if (/^\d+$/.test(hClean) && Number(hClean) === prob.usableHosts) {
+      fieldStatus.hosts = 'ok';
+    } else {
+      fieldStatus.hosts = 'err';
+      msgs.push(`Доступных хостов — ${prob.usableHosts} (2^${32 - prob.prefix} − 2 = ${prob.size} − 2).`);
+    }
+
+    const ok = Object.values(fieldStatus).every(s => s === 'ok');
+    return { ok, fieldStatus, msgs };
   }
 
   window.SubnetEngine = {
@@ -488,6 +585,8 @@
     checkVlsmAnswer,
     computePreviewBlocks,
     generateRandomClassful,
-    generateRandomVlsm
+    generateRandomVlsm,
+    generateBlitzProblem,
+    checkBlitzAnswer
   };
 })();

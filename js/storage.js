@@ -24,7 +24,8 @@
     cliCompleted: {},    // { [labId]: { completed: bool, mode: string } }
     flashcards: {},      // { [cardId]: 'weak' | 'mid' | 'good' }
     examHistory: [],     // [{ date, score, max, pct, label }]
-    randomPracticalCount: 0
+    randomPracticalCount: 0,
+    blitzSubnetCount: 0
   };
 
   function clone(obj) {
@@ -358,6 +359,14 @@
   let feedbackAdminCache = [];
   let feedbackAdminLoading = false;
   let feedbackAdminError = '';
+  let reviewsCache = [];
+  let reviewsPromise = null;
+  let reviewsLoading = false;
+  let reviewsError = '';
+  let chatCache = [];
+  let chatPromise = null;
+  let chatLoading = false;
+  let chatError = '';
   let authEpoch = 0;
   let syncTimer = null;
   let syncInFlight = false;
@@ -368,6 +377,8 @@
   let adminListeners = [];
   let leaderboardListeners = [];
   let feedbackListeners = [];
+  let reviewsListeners = [];
+  let chatListeners = [];
 
   function notifyAdmin() {
     adminListeners.forEach(fn => { try { fn(adminUsersCache.slice(), adminLoading, adminError); } catch (e) {} });
@@ -379,6 +390,14 @@
 
   function notifyFeedback() {
     feedbackListeners.forEach(fn => { try { fn(); } catch (e) {} });
+  }
+
+  function notifyReviews() {
+    reviewsListeners.forEach(fn => { try { fn(); } catch (e) {} });
+  }
+
+  function notifyChat() {
+    chatListeners.forEach(fn => { try { fn(); } catch (e) {} });
   }
 
   if (sb && sb.auth && sb.auth.onAuthStateChange) {
@@ -916,6 +935,14 @@
     feedbackAdminCache = [];
     feedbackAdminLoading = false;
     feedbackAdminError = '';
+    reviewsCache = [];
+    reviewsPromise = null;
+    reviewsLoading = false;
+    reviewsError = '';
+    chatCache = [];
+    chatPromise = null;
+    chatLoading = false;
+    chatError = '';
     if (sb) {
       // Локальный выход с ограничением по времени + гарантированная очистка токена
       try { await Promise.race([sb.auth.signOut({ scope: 'local' }), sleep(1200)]); } catch (e) {}
@@ -1353,6 +1380,237 @@
     }
   }
 
+  // ===== Reviews API (public authenticated reviews; own/admin delete) =====
+  async function refreshReviews() {
+    if (!sb || !currentUser) {
+      reviewsCache = [];
+      reviewsLoading = false;
+      reviewsError = '';
+      return [];
+    }
+    if (reviewsPromise) return reviewsPromise;
+
+    const myEpoch = authEpoch;
+    reviewsLoading = true;
+    reviewsError = '';
+    notifyReviews();
+    reviewsPromise = (async () => {
+      const res = await restFetch('rpc/get_reviews', {
+        method: 'POST',
+        body: '{}'
+      }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут загрузки отзывов.'
+      });
+      if (!res.ok) throw new Error(parseRestError(res, 'Ошибка загрузки отзывов'));
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !currentUser) return [];
+
+      reviewsCache = rows.map(r => ({
+        id: r.id,
+        isMine: !!r.is_mine,
+        authorName: censorNickname(r.author_name || 'Участник'),
+        authorAvatar: sanitizeAvatarUrl(r.author_avatar),
+        authorIsAdmin: !!r.author_is_admin,
+        rating: Number(r.rating) || 5,
+        text: String(r.text || ''),
+        createdAt: r.created_at || null,
+        updatedAt: r.updated_at || null
+      }));
+      reviewsError = '';
+      return reviewsCache;
+    })();
+
+    try {
+      return await reviewsPromise;
+    } catch (err) {
+      if (myEpoch === authEpoch) reviewsError = err && err.message ? err.message : 'Ошибка загрузки отзывов.';
+      throw err;
+    } finally {
+      reviewsPromise = null;
+      reviewsLoading = false;
+      notifyReviews();
+    }
+  }
+
+  async function addReview(rating, text) {
+    if (!sb || !currentUser) return { ok: false, error: 'Сначала войдите в профиль.' };
+    const stars = Math.max(1, Math.min(5, Math.round(Number(rating) || 0)));
+    const cleanText = String(text || '').trim();
+    if (stars < 1 || stars > 5) return { ok: false, error: 'Выберите оценку от 1 до 5 звёзд.' };
+    if (cleanText.length < 3) return { ok: false, error: 'Напишите хотя бы 3 символа.' };
+    if (cleanText.length > 1000) return { ok: false, error: 'Отзыв слишком длинный (макс. 1000 символов).' };
+
+    let res;
+    try {
+      res = await restFetch('reviews', {
+        method: 'POST',
+        headers: { 'Prefer': 'return=representation' },
+        body: JSON.stringify({ user_id: currentUser.id, rating: stars, text: cleanText })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут публикации отзыва.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось опубликовать отзыв') };
+    const rows = tryParseJson(res.text) || [];
+    if (rows[0]) {
+      const created = {
+        id: rows[0].id,
+        isMine: true,
+        authorName: censorNickname(currentUser.displayName),
+        authorAvatar: sanitizeAvatarUrl(currentUser.avatarUrl),
+        authorIsAdmin: isAdmin(),
+        rating: Number(rows[0].rating) || stars,
+        text: String(rows[0].text || cleanText),
+        createdAt: rows[0].created_at || new Date().toISOString(),
+        updatedAt: rows[0].updated_at || null
+      };
+      reviewsCache = [created, ...reviewsCache];
+      notifyReviews();
+    }
+    return { ok: true };
+  }
+
+  async function deleteReview(id) {
+    if (!sb || !currentUser || !id) return { ok: false, error: 'Не удалось удалить отзыв.' };
+    let res;
+    try {
+      res = await restFetch(`reviews?id=eq.${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'Prefer': 'return=minimal' }
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут удаления отзыва.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось удалить отзыв') };
+    reviewsCache = reviewsCache.filter(r => r.id !== id);
+    notifyReviews();
+    return { ok: true };
+  }
+
+  // ===== Community Chat API (all signed-in users can read/post; own/admin delete) =====
+  async function refreshChat(silent = false) {
+    if (!sb || !currentUser) {
+      chatCache = [];
+      chatLoading = false;
+      chatError = '';
+      return [];
+    }
+    if (chatPromise) return chatPromise;
+
+    const myEpoch = authEpoch;
+    if (!silent) {
+      chatLoading = true;
+      chatError = '';
+      notifyChat();
+    }
+    chatPromise = (async () => {
+      const res = await restFetch('rpc/get_chat_messages', {
+        method: 'POST',
+        body: JSON.stringify({ p_limit: 80 })
+      }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут загрузки чата.'
+      });
+      if (!res.ok) throw new Error(parseRestError(res, 'Ошибка загрузки чата'));
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !currentUser) return [];
+
+      chatCache = rows.map(m => ({
+        id: m.id,
+        isMine: !!m.is_mine,
+        authorName: censorNickname(m.author_name || 'Участник'),
+        authorAvatar: sanitizeAvatarUrl(m.author_avatar),
+        authorIsAdmin: !!m.author_is_admin,
+        message: String(m.message || ''),
+        createdAt: m.created_at || null
+      }));
+      chatError = '';
+      return chatCache;
+    })();
+
+    try {
+      return await chatPromise;
+    } catch (err) {
+      if (myEpoch === authEpoch && !silent) chatError = err && err.message ? err.message : 'Ошибка загрузки чата.';
+      throw err;
+    } finally {
+      chatPromise = null;
+      chatLoading = false;
+      notifyChat();
+    }
+  }
+
+  async function sendChatMessage(message) {
+    if (!sb || !currentUser) return { ok: false, error: 'Сначала войдите в профиль.' };
+    const text = String(message || '').trim();
+    if (!text.length) return { ok: false, error: 'Введите сообщение.' };
+    if (text.length > 600) return { ok: false, error: 'Сообщение слишком длинное (макс. 600 символов).' };
+
+    let res;
+    try {
+      res = await restFetch('chat_messages', {
+        method: 'POST',
+        headers: { 'Prefer': 'return=representation' },
+        body: JSON.stringify({ user_id: currentUser.id, message: text })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут отправки сообщения.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось отправить сообщение') };
+    const rows = tryParseJson(res.text) || [];
+    if (rows[0]) {
+      const created = {
+        id: rows[0].id,
+        isMine: true,
+        authorName: censorNickname(currentUser.displayName),
+        authorAvatar: sanitizeAvatarUrl(currentUser.avatarUrl),
+        authorIsAdmin: isAdmin(),
+        message: String(rows[0].message || text),
+        createdAt: rows[0].created_at || new Date().toISOString()
+      };
+      chatCache = [...chatCache, created];
+      if (chatCache.length > 100) chatCache = chatCache.slice(-100);
+      notifyChat();
+    }
+    return { ok: true };
+  }
+
+  async function deleteChatMessage(id) {
+    if (!sb || !currentUser || !id) return { ok: false, error: 'Не удалось удалить сообщение.' };
+    let res;
+    try {
+      res = await restFetch(`chat_messages?id=eq.${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'Prefer': 'return=minimal' }
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут удаления сообщения.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось удалить сообщение') };
+    chatCache = chatCache.filter(m => m.id !== id);
+    notifyChat();
+    return { ok: true };
+  }
+
   // ===== Leaderboard API (server-side SECURITY DEFINER RPC, zero PII leak) =====
   async function refreshLeaderboard() {
     if (!sb || !currentUser) {
@@ -1579,6 +1837,21 @@
     adminDeleteFeedback,
     getUnreadAdminFeedbackCount,
     onFeedbackChange: fn => { feedbackListeners.push(fn); },
+    // Reviews & Chat
+    getReviews: () => reviewsCache.slice(),
+    isReviewsLoading: () => reviewsLoading,
+    getReviewsError: () => reviewsError,
+    refreshReviews,
+    addReview,
+    deleteReview,
+    onReviewsChange: fn => { reviewsListeners.push(fn); },
+    getChatMessages: () => chatCache.slice(),
+    isChatLoading: () => chatLoading,
+    getChatError: () => chatError,
+    refreshChat,
+    sendChatMessage,
+    deleteChatMessage,
+    onChatChange: fn => { chatListeners.push(fn); },
     // Leaderboard & nickname filter
     isBadNickname,
     censorNickname,
@@ -1671,6 +1944,11 @@
     incRandomPractical() {
       const data = currentData();
       data.randomPracticalCount = (data.randomPracticalCount || 0) + 1;
+      scheduleSave();
+    },
+    incBlitzSubnet() {
+      const data = currentData();
+      data.blitzSubnetCount = (data.blitzSubnetCount || 0) + 1;
       scheduleSave();
     },
     markCliCompleted(labId, mode) {

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Сетевой Экзамен — проверка знаний по курсу «Компьютерные сети»</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232563EB'/><circle cx='9' cy='10' r='2.8' fill='white'/><circle cx='23' cy='10' r='2.8' fill='white'/><circle cx='16' cy='23' r='2.8' fill='white'/><path d='M11.6 10h8.8M10.4 12.4L14.6 20.6M21.6 12.4L17.4 20.6' stroke='white' stroke-width='2' stroke-linecap='round'/></svg>" />
-  <link rel="stylesheet" href="styles.css?v=12" />
+  <link rel="stylesheet" href="styles.css?v=13" />
 </head>
 <body>
   <!-- Auth Gate (shown when not signed in) -->
@@ -77,6 +77,14 @@
         <button class="nav-item nav-leaderboard" data-view="leaderboard">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 18h18l-1.5-11-4.5 4L12 5l-3 6-4.5-4L3 18z"/><path d="M4 21h16"/></svg>
           <span>Таблица лидеров</span>
+        </button>
+        <button class="nav-item" data-view="chat">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z"/></svg>
+          <span>Общий чат</span>
+        </button>
+        <button class="nav-item" data-view="reviews">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+          <span>Отзывы</span>
         </button>
         <div class="nav-divider"></div>
         <button class="nav-item" data-view="quiz">
@@ -159,12 +167,12 @@
   <script src="data/quiz.js"></script>
   <script src="data/flashcards.js"></script>
   <script src="data/cli-labs.js"></script>
-  <script src="data/practical.js"></script>
+  <script src="data/practical.js?v=13"></script>
   <script src="data/rubrics.js"></script>
-  <script src="js/storage.js?v=12"></script>
-  <script src="js/subnet.js"></script>
+  <script src="js/storage.js?v=13"></script>
+  <script src="js/subnet.js?v=13"></script>
   <script src="js/grader.js"></script>
   <script src="js/voice.js"></script>
-  <script src="js/app.js?v=12"></script>
+  <script src="js/app.js?v=13"></script>
 </body>
 </html>
