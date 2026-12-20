@@ -25,7 +25,8 @@
     flashcards: {},      // { [cardId]: 'weak' | 'mid' | 'good' }
     examHistory: [],     // [{ date, score, max, pct, label }]
     randomPracticalCount: 0,
-    blitzSubnetCount: 0
+    blitzSubnetCount: 0,
+    configBugsSolved: {} // { [bugId]: { solved: bool, attempts: n, at: ts } }
   };
 
   function clone(obj) {
@@ -46,7 +47,9 @@
       && Object.keys(d.cliCompleted || {}).length === 0
       && Object.keys(d.flashcards || {}).length === 0
       && (d.examHistory || []).length === 0
-      && !(d.randomPracticalCount > 0);
+      && !(d.randomPracticalCount > 0)
+      && !(d.blitzSubnetCount > 0)
+      && Object.keys(d.configBugsSolved || {}).length === 0;
   }
 
   // ===== Nickname censorship (RU + EN + homoglyphs + leetspeak, mirrors Postgres constraint) =====
@@ -367,6 +370,13 @@
   let chatPromise = null;
   let chatLoading = false;
   let chatError = '';
+  let chatOnlineCount = 0;
+  let chatLatestAt = null;
+  let chatPinned = null;
+  let dailyCache = [];
+  let dailyPromise = null;
+  let dailyLoading = false;
+  let dailyError = '';
   let authEpoch = 0;
   let syncTimer = null;
   let syncInFlight = false;
@@ -379,6 +389,16 @@
   let feedbackListeners = [];
   let reviewsListeners = [];
   let chatListeners = [];
+  let chatMetaListeners = [];
+  let dailyListeners = [];
+
+  function notifyChatMeta() {
+    chatMetaListeners.forEach(fn => { try { fn(); } catch (e) {} });
+  }
+
+  function notifyDaily() {
+    dailyListeners.forEach(fn => { try { fn(); } catch (e) {} });
+  }
 
   function notifyAdmin() {
     adminListeners.forEach(fn => { try { fn(adminUsersCache.slice(), adminLoading, adminError); } catch (e) {} });
@@ -628,7 +648,11 @@
       adminUsersCache = [];
       feedbackAdminCache = [];
     }
-    setTimeout(() => { refreshMyFeedback().catch(() => {}); }, 250);
+    setTimeout(() => {
+      refreshMyFeedback().catch(() => {});
+      pingOnline().catch(() => {});
+      refreshChatMeta().catch(() => {});
+    }, 250);
     return currentUser;
   }
 
@@ -943,6 +967,13 @@
     chatPromise = null;
     chatLoading = false;
     chatError = '';
+    chatOnlineCount = 0;
+    chatLatestAt = null;
+    chatPinned = null;
+    dailyCache = [];
+    dailyPromise = null;
+    dailyLoading = false;
+    dailyError = '';
     if (sb) {
       // Локальный выход с ограничением по времени + гарантированная очистка токена
       try { await Promise.race([sb.auth.signOut({ scope: 'local' }), sleep(1200)]); } catch (e) {}
@@ -1497,7 +1528,152 @@
     return { ok: true };
   }
 
-  // ===== Community Chat API (all signed-in users can read/post; own/admin delete) =====
+  async function updateReview(id, rating, text) {
+    if (!sb || !currentUser || !id) return { ok: false, error: 'Не удалось обновить отзыв.' };
+    const stars = Math.max(1, Math.min(5, Math.round(Number(rating) || 0)));
+    const cleanText = String(text || '').trim();
+    if (stars < 1 || stars > 5) return { ok: false, error: 'Выберите оценку от 1 до 5 звёзд.' };
+    if (cleanText.length < 3) return { ok: false, error: 'Напишите хотя бы 3 символа.' };
+    if (cleanText.length > 1000) return { ok: false, error: 'Отзыв слишком длинный (макс. 1000 символов).' };
+
+    let res;
+    try {
+      res = await restFetch(`reviews?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Prefer': 'return=representation' },
+        body: JSON.stringify({ rating: stars, text: cleanText })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут сохранения отзыва.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось обновить отзыв') };
+    const rows = tryParseJson(res.text) || [];
+    const updated = rows[0];
+    if (!updated) return { ok: false, error: 'Нет прав на редактирование этого отзыва.' };
+    reviewsCache = reviewsCache.map(r => r.id === id ? Object.assign({}, r, {
+      rating: Number(updated.rating) || stars,
+      text: String(updated.text || cleanText),
+      updatedAt: updated.updated_at || new Date().toISOString()
+    }) : r);
+    notifyReviews();
+    return { ok: true };
+  }
+
+  // ===== Community Chat API (all signed-in users can read/post; reactions, pin, online & unread) =====
+  const CHAT_EMOJIS = ['👍', '🔥', '❤️', '😂', '👏'];
+
+  function chatSeenStorageKey() {
+    return currentUser ? `net_exam_chat_seen_${currentUser.id}` : '';
+  }
+
+  function getChatSeenTs() {
+    const k = chatSeenStorageKey();
+    if (!k) return 0;
+    try { return Number(localStorage.getItem(k) || 0) || 0; } catch (e) { return 0; }
+  }
+
+  function markChatSeen() {
+    const k = chatSeenStorageKey();
+    if (!k) return;
+    let latest = getChatSeenTs();
+    const metaTs = chatLatestAt ? (Date.parse(chatLatestAt) || 0) : 0;
+    if (metaTs > latest) latest = metaTs;
+    chatCache.forEach(m => {
+      const ts = m.createdAt ? (Date.parse(m.createdAt) || 0) : 0;
+      if (ts > latest) latest = ts;
+    });
+    if (!latest) latest = Date.now();
+    try { localStorage.setItem(k, String(latest)); } catch (e) {}
+    notifyChatMeta();
+  }
+
+  function hasUnreadChat() {
+    if (!currentUser || !chatLatestAt) return false;
+    const latestTs = Date.parse(chatLatestAt) || 0;
+    if (!latestTs) return false;
+    return latestTs > getChatSeenTs();
+  }
+
+  function normalizeReactions(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter(x => x && CHAT_EMOJIS.includes(x.emoji) && Number(x.count) > 0)
+      .map(x => ({ emoji: x.emoji, count: Number(x.count) || 0, mine: !!x.mine }));
+  }
+
+  function mapChatRow(m) {
+    return {
+      id: m.id,
+      isMine: !!m.is_mine,
+      isPinned: !!m.is_pinned,
+      authorName: censorNickname(m.author_name || 'Участник'),
+      authorAvatar: sanitizeAvatarUrl(m.author_avatar),
+      authorIsAdmin: !!m.author_is_admin,
+      message: String(m.message || ''),
+      reactions: normalizeReactions(m.reactions),
+      createdAt: m.created_at || null
+    };
+  }
+
+  async function refreshChatMeta() {
+    if (!sb || !currentUser) return null;
+    const myEpoch = authEpoch;
+    try {
+      const res = await restFetch('rpc/get_chat_meta', {
+        method: 'POST',
+        body: '{}'
+      }, {
+        timeouts: [4000, 6000],
+        fallbackTimeouts: [4000, 6000],
+        timeoutMsg: 'Таймаут метаданных чата.'
+      });
+      if (!res.ok) return null;
+      const body = tryParseJson(res.text) || {};
+      if (myEpoch !== authEpoch || !currentUser) return null;
+      chatOnlineCount = Number(body.online_count) || 0;
+      chatLatestAt = body.latest_msg_at || null;
+      chatPinned = body.pinned ? {
+        id: body.pinned.id,
+        authorName: censorNickname(body.pinned.author_name || 'Админ'),
+        message: String(body.pinned.message || ''),
+        createdAt: body.pinned.created_at || null
+      } : null;
+      notifyChatMeta();
+      return body;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function pingOnline() {
+    if (!sb || !currentUser) return 0;
+    const myEpoch = authEpoch;
+    try {
+      const res = await restFetch('rpc/ping_online', {
+        method: 'POST',
+        body: '{}'
+      }, {
+        timeouts: [4000, 6000],
+        fallbackTimeouts: [4000, 6000],
+        timeoutMsg: 'Таймаут онлайна.'
+      });
+      if (!res.ok) return chatOnlineCount;
+      const val = tryParseJson(res.text);
+      if (myEpoch !== authEpoch || !currentUser) return 0;
+      if (typeof val === 'number') {
+        chatOnlineCount = val;
+        notifyChatMeta();
+      }
+      return chatOnlineCount;
+    } catch (e) {
+      return chatOnlineCount;
+    }
+  }
+
   async function refreshChat(silent = false) {
     if (!sb || !currentUser) {
       chatCache = [];
@@ -1526,16 +1702,19 @@
       const rows = tryParseJson(res.text) || [];
       if (myEpoch !== authEpoch || !currentUser) return [];
 
-      chatCache = rows.map(m => ({
-        id: m.id,
-        isMine: !!m.is_mine,
-        authorName: censorNickname(m.author_name || 'Участник'),
-        authorAvatar: sanitizeAvatarUrl(m.author_avatar),
-        authorIsAdmin: !!m.author_is_admin,
-        message: String(m.message || ''),
-        createdAt: m.created_at || null
-      }));
+      chatCache = rows.map(mapChatRow);
+      const pinnedMsg = chatCache.find(m => m.isPinned);
+      if (pinnedMsg) {
+        chatPinned = { id: pinnedMsg.id, authorName: pinnedMsg.authorName, message: pinnedMsg.message, createdAt: pinnedMsg.createdAt };
+      } else if (chatCache.length > 0 && chatPinned && chatCache.some(m => m.id === chatPinned.id)) {
+        chatPinned = null;
+      }
+      if (chatCache.length) {
+        const lastTs = chatCache[chatCache.length - 1].createdAt;
+        if (lastTs && (!chatLatestAt || Date.parse(lastTs) > Date.parse(chatLatestAt))) chatLatestAt = lastTs;
+      }
       chatError = '';
+      notifyChatMeta();
       return chatCache;
     })();
 
@@ -1577,16 +1756,82 @@
       const created = {
         id: rows[0].id,
         isMine: true,
+        isPinned: false,
         authorName: censorNickname(currentUser.displayName),
         authorAvatar: sanitizeAvatarUrl(currentUser.avatarUrl),
         authorIsAdmin: isAdmin(),
         message: String(rows[0].message || text),
+        reactions: [],
         createdAt: rows[0].created_at || new Date().toISOString()
       };
       chatCache = [...chatCache, created];
       if (chatCache.length > 100) chatCache = chatCache.slice(-100);
+      chatLatestAt = created.createdAt;
+      markChatSeen();
       notifyChat();
     }
+    return { ok: true };
+  }
+
+  async function toggleChatReaction(messageId, emoji) {
+    if (!sb || !currentUser || !messageId || !CHAT_EMOJIS.includes(emoji)) {
+      return { ok: false, error: 'Недопустимая реакция.' };
+    }
+    let res;
+    try {
+      res = await restFetch('rpc/toggle_chat_reaction', {
+        method: 'POST',
+        body: JSON.stringify({ p_message_id: messageId, p_emoji: emoji })
+      }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут реакции.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось поставить реакцию') };
+    const body = tryParseJson(res.text) || {};
+    const added = !!body.added;
+    chatCache = chatCache.map(m => {
+      if (m.id !== messageId) return m;
+      const list = (m.reactions || []).slice();
+      const idx = list.findIndex(r => r.emoji === emoji);
+      if (added) {
+        if (idx >= 0) list[idx] = { emoji, count: list[idx].count + 1, mine: true };
+        else list.push({ emoji, count: 1, mine: true });
+      } else if (idx >= 0) {
+        const nextCount = list[idx].count - 1;
+        if (nextCount <= 0) list.splice(idx, 1);
+        else list[idx] = { emoji, count: nextCount, mine: false };
+      }
+      return Object.assign({}, m, { reactions: list });
+    });
+    notifyChat();
+    return { ok: true, added };
+  }
+
+  async function adminTogglePinChat(messageId, pin) {
+    if (!isAdmin() || !messageId) return { ok: false, error: 'Недостаточно прав.' };
+    let res;
+    try {
+      res = await restFetch('rpc/admin_toggle_pin_chat', {
+        method: 'POST',
+        body: JSON.stringify({ target_id: messageId, pin: !!pin })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут закрепления.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось обновить закреп') };
+    chatCache = chatCache.map(m => Object.assign({}, m, { isPinned: pin ? (m.id === messageId) : (m.id === messageId ? false : m.isPinned) }));
+    const pm = chatCache.find(m => m.isPinned);
+    chatPinned = pm ? { id: pm.id, authorName: pm.authorName, message: pm.message, createdAt: pm.createdAt } : null;
+    notifyChat();
+    notifyChatMeta();
     return { ok: true };
   }
 
@@ -1606,9 +1851,166 @@
       return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
     }
     if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось удалить сообщение') };
+    if (chatPinned && chatPinned.id === id) chatPinned = null;
     chatCache = chatCache.filter(m => m.id !== id);
     notifyChat();
+    notifyChatMeta();
     return { ok: true };
+  }
+
+  // ===== Daily Challenge («Билет дня», deterministic per Moscow date) =====
+  function getMoscowDay() {
+    try {
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    } catch (e) {
+      const d = new Date(Date.now() + 3 * 3600 * 1000);
+      return d.toISOString().slice(0, 10);
+    }
+  }
+
+  function hashDaySeed(str) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function seededRand(seedRef) {
+    let t = (seedRef.s += 0x6D2B79F5) >>> 0;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  function getDailyChallengeSpec(dayStr) {
+    const day = dayStr || getMoscowDay();
+    const list = window.THEORY_DATA || [];
+    const sr = { s: hashDaySeed(`net-exam-daily:${day}`) };
+    const topicIdx = list.length ? Math.floor(seededRand(sr) * list.length) : 0;
+    const topic = list[topicIdx] || null;
+
+    const prefixes = [25, 26, 27, 28, 29, 30, 22, 23];
+    const prefix = prefixes[Math.floor(seededRand(sr) * prefixes.length)];
+    let ipInt;
+    if (prefix >= 24) {
+      const o2 = 1 + Math.floor(seededRand(sr) * 250);
+      const o3 = 1 + Math.floor(seededRand(sr) * 253);
+      ipInt = ((192 << 24) | (168 << 16) | (o2 << 8) | o3) >>> 0;
+    } else {
+      const o2 = 16 + Math.floor(seededRand(sr) * 16);
+      const o3 = 1 + Math.floor(seededRand(sr) * 253);
+      const o4 = 1 + Math.floor(seededRand(sr) * 253);
+      ipInt = ((172 << 24) | (o2 << 16) | (o3 << 8) | o4) >>> 0;
+    }
+    const maskInt = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    const netInt = (ipInt & maskInt) >>> 0;
+    const size = Math.pow(2, 32 - prefix);
+    const bcastInt = (netInt + size - 1) >>> 0;
+    const toStr = v => [(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255].join('.');
+
+    const blitz = {
+      id: `daily-blitz-${day}`,
+      ip: toStr(ipInt),
+      prefix,
+      hard: prefix < 24,
+      mask: toStr(maskInt),
+      net: toStr(netInt),
+      first: toStr((netInt + 1) >>> 0),
+      last: toStr((bcastInt - 1) >>> 0),
+      broadcast: toStr(bcastInt),
+      size,
+      usableHosts: size - 2
+    };
+    return { day, topic, blitz };
+  }
+
+  async function refreshDailyChallenge(dayStr) {
+    if (!sb || !currentUser) {
+      dailyCache = [];
+      return [];
+    }
+    if (dailyPromise) return dailyPromise;
+    const day = dayStr || getMoscowDay();
+    const myEpoch = authEpoch;
+    dailyLoading = true;
+    dailyError = '';
+    notifyDaily();
+    dailyPromise = (async () => {
+      const res = await restFetch('rpc/get_daily_challenge', {
+        method: 'POST',
+        body: JSON.stringify({ p_day: day })
+      }, {
+        timeouts: [4500, 6500],
+        fallbackTimeouts: [4500, 6500],
+        timeoutMsg: 'Таймаут загрузки билета дня.'
+      });
+      if (!res.ok) throw new Error(parseRestError(res, 'Ошибка загрузки билета дня'));
+      const rows = tryParseJson(res.text) || [];
+      if (myEpoch !== authEpoch || !currentUser) return [];
+      dailyCache = rows.map(r => ({
+        rank: Number(r.rank) || 0,
+        displayName: censorNickname(r.display_name || 'Участник'),
+        avatarUrl: sanitizeAvatarUrl(r.avatar_url),
+        isMe: !!r.is_me,
+        openPct: Number(r.open_pct) || 0,
+        blitzOk: !!r.blitz_ok,
+        score: Number(r.score) || 0,
+        completedAt: r.completed_at || null
+      }));
+      dailyError = '';
+      return dailyCache;
+    })();
+    try {
+      return await dailyPromise;
+    } catch (err) {
+      if (myEpoch === authEpoch) dailyError = err && err.message ? err.message : 'Ошибка загрузки билета дня.';
+      throw err;
+    } finally {
+      dailyPromise = null;
+      dailyLoading = false;
+      notifyDaily();
+    }
+  }
+
+  async function submitDailyChallenge(dayStr, topicId, openPct, blitzOk) {
+    if (!sb || !currentUser) return { ok: false, error: 'Сначала войдите в профиль.' };
+    const day = dayStr || getMoscowDay();
+    const clampedOpen = Math.max(0, Math.min(100, Math.round(Number(openPct) || 0)));
+    const bOk = !!blitzOk;
+    // score строго в [0..100] согласно CHECK-ограничению БД
+    const newScore = Math.max(0, Math.min(100, Math.round(clampedOpen * 0.65 + (bOk ? 35 : 0))));
+    const prevMine = dailyCache.find(r => r.isMe);
+    if (prevMine && prevMine.score > newScore) {
+      return { ok: true, score: prevMine.score, keptBest: true };
+    }
+
+    let res;
+    try {
+      res = await restFetch('daily_challenge_results?on_conflict=day,user_id', {
+        method: 'POST',
+        headers: { 'Prefer': 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({
+          day,
+          user_id: currentUser.id,
+          topic_id: Number(topicId),
+          open_pct: clampedOpen,
+          blitz_ok: bOk,
+          score: newScore,
+          completed_at: new Date().toISOString()
+        })
+      }, {
+        timeouts: [5000, 7500],
+        fallbackTimeouts: [5000, 7500],
+        timeoutMsg: 'Таймаут сохранения результата билета дня.'
+      });
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : 'Нет связи с сервером.' };
+    }
+    if (!res.ok) return { ok: false, error: parseRestError(res, 'Не удалось сохранить результат') };
+    await refreshDailyChallenge(day).catch(() => {});
+    return { ok: true, score: newScore, keptBest: false };
   }
 
   // ===== Leaderboard API (server-side SECURITY DEFINER RPC, zero PII leak) =====
@@ -1708,7 +2110,7 @@
     const os = data.openStats && data.openStats[topicId];
     const qs = data.quizStats && data.quizStats[topicId];
     const rating = (data.selfRatings && data.selfRatings[topicId]) || null;
-    const ratingMap = { weak: 25, mid: 60, good: 95 };
+    const ratingMap = { weak: 25, mid: 60, good: 100 };
 
     const openPct = os && os.attempts > 0 ? os.lastPct : null;
     const quizPct = qs && qs.total > 0 ? Math.round((qs.correct / qs.total) * 100) : null;
@@ -1763,6 +2165,10 @@
     const cSolved = cliList.filter(l => data.cliCompleted && data.cliCompleted[l.id] && data.cliCompleted[l.id].completed).length;
     const cPct = cliList.length ? (cSolved / cliList.length) * 100 : 0;
     const fcKnown = fcList.filter(c => data.flashcards && data.flashcards[c.id] === 'good').length;
+    const bugsList = window.CONFIG_BUGS || [];
+    const bugsSolved = bugsList.filter(b => data.configBugsSolved && data.configBugsSolved[b.id] && data.configBugsSolved[b.id].solved).length;
+    const customList = (window.PRACTICAL_DATA && Array.isArray(window.PRACTICAL_DATA.customProblems)) ? window.PRACTICAL_DATA.customProblems : [];
+    const customSolved = customList.filter(p => data.practicalSolved && data.practicalSolved[p.id] && data.practicalSolved[p.id].solved).length;
 
     const overall = Math.round(theoryAvg * 0.65 + pPct * 0.25 + cPct * 0.10);
     const activeQuizIds = new Set((window.QUIZ_DATA || []).map(q => q.id));
@@ -1781,8 +2187,12 @@
       goodCount,
       practicalSolved: pSolved,
       totalPractical: practicalList.length,
+      customSolved,
+      totalCustom: customList.length,
       cliSolved: cSolved,
       totalCli: cliList.length,
+      bugsSolved,
+      totalBugs: bugsList.length,
       fcKnown,
       totalFc: fcList.length,
       examsCount: history.length,
@@ -1790,6 +2200,23 @@
       avgExamPct,
       mistakesCount
     };
+  }
+
+  function computeAchievementsFor(data, lbRank) {
+    const r = computeReadinessFor(data || DEFAULT_DATA);
+    const openAttempts = Object.values((data && data.openStats) || {}).reduce((acc, s) => acc + (s && s.attempts ? s.attempts : 0), 0);
+    const blitzCount = Number((data && data.blitzSubnetCount) || 0);
+    return [
+      { id: 'first_open', icon: '🎯', title: 'Первый ответ', desc: 'Проверить суть хотя бы в 1 билете', unlocked: openAttempts >= 1 },
+      { id: 'all_theory', icon: '📚', title: 'Знаток теории', desc: `Разобрать все ${r.totalTheory} билетов`, unlocked: r.totalTheory > 0 && r.covered >= r.totalTheory },
+      { id: 'all_pdf', icon: '🧮', title: 'Мастер подсетей', desc: `Решить все ${r.totalPractical} официальных задач`, unlocked: r.totalPractical > 0 && r.practicalSolved >= r.totalPractical },
+      { id: 'all_custom', icon: '🧩', title: 'Вне программы', desc: `Решить все ${r.totalCustom} авторских задач (П7–П14)`, unlocked: r.totalCustom > 0 && r.customSolved >= r.totalCustom },
+      { id: 'blitz_5', icon: '⚡', title: 'Блиц-молния', desc: 'Решить 5+ задач блица IP/CIDR', unlocked: blitzCount >= 5 },
+      { id: 'all_cli', icon: '💻', title: 'Админ Cisco IOS', desc: `Пройти все ${r.totalCli} CLI-лабораторных`, unlocked: r.totalCli > 0 && r.cliSolved >= r.totalCli },
+      { id: 'bugs_5', icon: '🕵️', title: 'Охотник на баги', desc: 'Найти ошибку в 5+ конфигах Cisco', unlocked: r.bugsSolved >= 5 },
+      { id: 'perfect_100', icon: '💯', title: 'Абсолют 100%', desc: 'Достигнуть честной готовности 100%', unlocked: r.overall >= 100 },
+      { id: 'crown', icon: '👑', title: 'Корона лидера', desc: 'Занять 1-е место в таблице лидеров', unlocked: lbRank === 1 && r.overall > 0 }
+    ];
   }
 
   function currentData() {
@@ -1843,15 +2270,37 @@
     getReviewsError: () => reviewsError,
     refreshReviews,
     addReview,
+    updateReview,
     deleteReview,
     onReviewsChange: fn => { reviewsListeners.push(fn); },
+    CHAT_EMOJIS,
     getChatMessages: () => chatCache.slice(),
     isChatLoading: () => chatLoading,
     getChatError: () => chatError,
+    getChatOnlineCount: () => chatOnlineCount,
+    getChatPinned: () => chatPinned,
+    hasUnreadChat,
+    markChatSeen,
+    refreshChatMeta,
+    pingOnline,
     refreshChat,
     sendChatMessage,
+    toggleChatReaction,
+    adminTogglePinChat,
     deleteChatMessage,
     onChatChange: fn => { chatListeners.push(fn); },
+    onChatMetaChange: fn => { chatMetaListeners.push(fn); },
+    // Daily Challenge
+    getMoscowDay,
+    getDailyChallengeSpec,
+    getDailyResults: () => dailyCache.slice(),
+    isDailyLoading: () => dailyLoading,
+    getDailyError: () => dailyError,
+    refreshDailyChallenge,
+    submitDailyChallenge,
+    onDailyChange: fn => { dailyListeners.push(fn); },
+    // Achievements
+    computeAchievementsFor,
     // Leaderboard & nickname filter
     isBadNickname,
     censorNickname,
@@ -1954,6 +2403,17 @@
     markCliCompleted(labId, mode) {
       const data = currentData();
       data.cliCompleted[labId] = { completed: true, mode: mode || 'build', at: Date.now() };
+      scheduleSave();
+    },
+    markConfigBugSolved(bugId, solved) {
+      const data = currentData();
+      if (!data.configBugsSolved) data.configBugsSolved = {};
+      const prev = data.configBugsSolved[bugId] || { solved: false, attempts: 0 };
+      data.configBugsSolved[bugId] = {
+        solved: prev.solved || !!solved,
+        attempts: prev.attempts + 1,
+        at: Date.now()
+      };
       scheduleSave();
     },
     rateFlashcard(cardId, rating) {

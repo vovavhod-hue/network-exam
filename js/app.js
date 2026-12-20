@@ -112,6 +112,7 @@
     // Theory
     theoryModule: 'all',
     theoryStatus: 'all',
+    theoryOnlyWeak: false,
     theorySearch: '',
     theoryOralMode: true,
     theoryExpanded: new Set(),
@@ -122,19 +123,26 @@
     randomProblem: null,
     classfulState: { cls: '', impossible: false, mask: '', sBits: '', hBits: '', result: null, showHint: false, showSolution: false },
     vlsmState: { rows: [{},{},{}], result: null, showHint: false, showSolution: false },
-    // CLI
+    // CLI & Config Bug-Hunt
+    cliViewMode: 'labs', // 'labs' | 'bugs'
     cliLabId: 'cli-ssh',
     cliMode: 'build', // 'build' | 'type'
     cliStep: 0,
     cliChips: [],
     cliLog: [],
     cliWrongFlash: null,
+    bugIdx: 0,
+    bugSelected: new Set(),
+    bugChecked: false,
+    bugShowFix: false,
     // Flashcards
     fcCat: 'all',
     fcOnlyWeak: false,
     fcList: [],
     fcIndex: 0,
     fcFlipped: false,
+    // Cheatsheet Subnet Calculator
+    calcInput: '192.168.10.42/26',
     // Exam Simulator (2 open questions + 1 practical task)
     examPracticeMode: 'any', // 'any' | 'official' | 'classful' | 'vlsm'
     exam: null,
@@ -151,14 +159,46 @@
     // Reviews & Chat
     revDraftRating: 5,
     revDraftText: '',
+    revEditingId: null,
+    revEditRating: 5,
+    revEditText: '',
     chatDraft: '',
     chatPollId: null,
+    onlineHeartbeatId: null,
+    // Daily Challenge
+    dailyOpen: false,
+    dailyAnswer: '',
+    dailyGrade: null,
+    dailyBlitzAns: { mask: '', net: '', first: '', last: '', broadcast: '', hosts: '', result: null },
     // Blitz IP/CIDR trainer
     blitzActive: false,
     blitzHard: false,
     blitzProblem: null,
     blitzAns: { mask: '', net: '', first: '', last: '', broadcast: '', hosts: '', result: null, showSolution: false }
   };
+
+  function stopOnlineHeartbeat() {
+    if (ui.onlineHeartbeatId) {
+      clearInterval(ui.onlineHeartbeatId);
+      ui.onlineHeartbeatId = null;
+    }
+  }
+
+  function startOnlineHeartbeat() {
+    stopOnlineHeartbeat();
+    ui.onlineHeartbeatId = setInterval(() => {
+      if (document.visibilityState !== 'visible' || !Store.isAuthenticated()) return;
+      if (Store.pingOnline) Store.pingOnline().catch(() => {});
+      if (Store.refreshChatMeta) Store.refreshChatMeta().catch(() => {});
+    }, 60000);
+  }
+
+  function updateChatUnreadBadge() {
+    const b = $('#badgeChatUnread');
+    if (!b || !Store.hasUnreadChat) return;
+    const show = Store.isAuthenticated() && currentView !== 'chat' && Store.hasUnreadChat();
+    b.hidden = !show;
+  }
 
   function stopChatPolling() {
     if (ui.chatPollId) {
@@ -367,17 +407,30 @@
   function resetEphemeralUserState() {
     stopExamTimer();
     stopChatPolling();
+    stopOnlineHeartbeat();
     if (window.VoiceDictation) VoiceDictation.stop();
     ui.quizSession = null;
+    ui.theoryOnlyWeak = false;
     ui.theoryExpanded = new Set();
     ui.theoryRevealed = new Set();
     ui.theoryEssence = {};
+    ui.cliViewMode = 'labs';
+    ui.bugIdx = 0;
+    ui.bugSelected = new Set();
+    ui.bugChecked = false;
+    ui.bugShowFix = false;
     ui.randomProblem = null;
     ui.blitzActive = false;
     ui.blitzProblem = null;
     ui.chatDraft = '';
     ui.revDraftText = '';
     ui.revDraftRating = 5;
+    ui.revEditingId = null;
+    ui.revEditText = '';
+    ui.dailyOpen = false;
+    ui.dailyAnswer = '';
+    ui.dailyGrade = null;
+    ui.dailyBlitzAns = { mask: '', net: '', first: '', last: '', broadcast: '', hosts: '', result: null };
     resetPracticeFormState();
     ui.exam = null;
     ui.adminExpandedKey = null;
@@ -531,6 +584,7 @@
     $('#badgePractical').textContent = `${r.practicalSolved}/${r.totalPractical}`;
     $('#badgeCli').textContent = `${r.cliSolved}/${r.totalCli}`;
     updateFeedbackBadges();
+    updateChatUnreadBadge();
   }
 
   function stopExamTimer() {
@@ -640,14 +694,23 @@
         .catch(() => { if (currentView === 'reviews') render(); });
     }
     if (view === 'chat' && Store.refreshChat) {
+      if (Store.markChatSeen) Store.markChatSeen();
+      updateChatUnreadBadge();
       startChatPolling();
+      if (Store.refreshChatMeta) Store.refreshChatMeta().catch(() => {});
       Store.refreshChat(false)
         .then(() => {
+          if (Store.markChatSeen) Store.markChatSeen();
           if (currentView === 'chat') {
+            updateChatHeaderMetaDom();
             updateChatListDom(true);
           }
+          updateChatUnreadBadge();
         })
         .catch(() => {});
+    }
+    if (view === 'dashboard' && Store.refreshDailyChallenge) {
+      Store.refreshDailyChallenge().then(() => { if (currentView === 'dashboard') render(); }).catch(() => {});
     }
   }
 
@@ -666,14 +729,7 @@
     gate.innerHTML = `
       <div class="auth-card">
         <div class="auth-brand">
-          <div class="brand-logo" aria-hidden="true">
-            <svg viewBox="0 0 32 32" fill="none">
-              <circle cx="8.5" cy="9.5" r="3" stroke="currentColor" stroke-width="2.2" />
-              <circle cx="23.5" cy="9.5" r="3" stroke="currentColor" stroke-width="2.2" />
-              <circle cx="16" cy="23" r="3" stroke="currentColor" stroke-width="2.2" />
-              <path d="M11.5 9.5h9M10.2 12l4.2 8.4M21.8 12l-4.2 8.4" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
-            </svg>
-          </div>
+          <img src="icons/icon-192.png?v=14" alt="" class="brand-logo-img" />
           <div>
             <h1>Сетевой Экзамен</h1>
             <p>Войдите, чтобы сохранять статистику и историю билетов</p>
@@ -753,6 +809,7 @@
       }
       ui.authError = '';
       resetEphemeralUserState();
+      startOnlineHeartbeat();
       gate.hidden = true;
       shell.hidden = false;
       currentView = 'dashboard';
@@ -763,6 +820,7 @@
         ? `Добро пожаловать, ${res.user.displayName}! Догружаем статистику из облака…`
         : `Добро пожаловать, ${res.user.displayName}!`, res.pendingSync ? 4200 : 2600);
       render();
+      if (Store.refreshDailyChallenge) Store.refreshDailyChallenge().catch(() => {});
     };
   }
 
@@ -861,6 +919,88 @@
         </tbody></table></div>`
       : `<div class="empty-state">Вы ещё не сдавали пробный экзамен. Запустите симулятор, чтобы получить реалистичную проверку!</div>`;
 
+    const dailySpec = Store.getDailyChallengeSpec ? Store.getDailyChallengeSpec() : null;
+    const dailyRows = Store.getDailyResults ? Store.getDailyResults() : [];
+    const dailyMe = dailyRows.find(x => x.isMe) || null;
+    const dTopic = dailySpec && dailySpec.topic;
+    const dBlitz = dailySpec && dailySpec.blitz;
+    const dAns = ui.dailyBlitzAns || {};
+
+    const dailyCardHtml = (dailySpec && dTopic && dBlitz) ? `
+      <div class="card daily-card">
+        <div class="card-header">
+          <div>
+            <div class="row-wrap" style="gap:8px">
+              <span class="chip blue">Билет дня · ${esc(dailySpec.day)}</span>
+              ${dailyMe ? `<span class="chip green">Сдано: ${dailyMe.score}/100</span>` : '<span class="chip amber">Единый для всей группы</span>'}
+            </div>
+            <h3 class="card-title mt-8">Q${dTopic.id}: ${esc(dTopic.title)} + блиц <code>${esc(dBlitz.ip)}/${dBlitz.prefix}</code></h3>
+            <p class="card-subtitle">Один вопрос по сути (65 баллов) + одна задача IP/CIDR (35 баллов). Лучший результат дня попадает в мини-топ!</p>
+          </div>
+          <div class="row-wrap">
+            <button type="button" class="btn btn-primary btn-sm" id="dailyToggleBtn">${ui.dailyOpen ? 'Свернуть' : (dailyMe ? 'Улучшить результат' : 'Решить билет дня')}</button>
+          </div>
+        </div>
+        ${ui.dailyOpen ? `
+          <div class="stack-12 mt-12">
+            <div>
+              <div class="exam-q-head mb-8">
+                <strong>1. Вопрос по сути (Q${dTopic.id})</strong>
+                <span class="word-counter" id="dailyWc">Слов: ${countWords(ui.dailyAnswer)}</span>
+              </div>
+              <textarea id="dailyAnswerTa" class="textarea answer-textarea-lg" style="min-height:110px" placeholder="Раскройте главную суть своими словами или нажмите «Надиктовать»…">${esc(ui.dailyAnswer)}</textarea>
+              ${voiceInterimHtml('daily-q')}
+              <div class="row-wrap mt-8">
+                ${micBtnHtml('daily-q')}
+                <button type="button" class="btn btn-sm btn-ghost" data-open-topic="${dTopic.id}">Открыть конспект Q${dTopic.id}</button>
+              </div>
+              ${ui.dailyGrade ? renderEssencePanelHtml(ui.dailyGrade, { showNote: false }) : ''}
+            </div>
+            <div>
+              <strong style="display:block; margin-bottom:8px">2. Блиц IP/CIDR: <code>${esc(dBlitz.ip)}/${dBlitz.prefix}</code></strong>
+              <div class="grid-3">
+                <div class="field"><label>Маска</label><input class="input mono" id="dBlitzMask" placeholder="255.255.255.192" value="${esc(dAns.mask || '')}" /></div>
+                <div class="field"><label>Адрес сети</label><input class="input mono" id="dBlitzNet" placeholder="192.168.1.0" value="${esc(dAns.net || '')}" /></div>
+                <div class="field"><label>Первый хост</label><input class="input mono" id="dBlitzFirst" placeholder="192.168.1.1" value="${esc(dAns.first || '')}" /></div>
+                <div class="field"><label>Последний хост</label><input class="input mono" id="dBlitzLast" placeholder="192.168.1.62" value="${esc(dAns.last || '')}" /></div>
+                <div class="field"><label>Broadcast</label><input class="input mono" id="dBlitzBcast" placeholder="192.168.1.63" value="${esc(dAns.broadcast || '')}" /></div>
+                <div class="field"><label>Доступно хостов</label><input class="input mono" id="dBlitzHosts" placeholder="62" value="${esc(dAns.hosts || '')}" /></div>
+              </div>
+              ${dAns.result ? `
+                <div class="result-box ${dAns.result.ok ? 'ok' : 'bad'} mt-8">
+                  <strong>${dAns.result.ok ? 'Блиц решён верно! (+35 баллов)' : 'В блице есть неточности (+0 баллов)'}</strong>
+                  ${dAns.result.msgs.length ? `<ul style="margin:4px 0 0 16px">${dAns.result.msgs.map(m => `<li>${esc(m)}</li>`).join('')}</ul>` : ''}
+                </div>
+              ` : ''}
+            </div>
+            <div class="row-wrap">
+              <button type="button" class="btn btn-primary" id="dailySubmitBtn">Проверить и сохранить результат дня</button>
+            </div>
+          </div>
+        ` : ''}
+        ${dailyRows.length ? `
+          <div class="mt-12">
+            <div class="text-sm text-soft mb-8"><b>Топ дня (${dailyRows.length}):</b></div>
+            <div class="daily-top-list">
+              ${dailyRows.slice(0, 5).map(dr => `
+                <div class="daily-top-row ${dr.isMe ? 'is-me' : ''}">
+                  <div class="row-wrap" style="gap:8px">
+                    <span class="mono" style="min-width:22px"><b>${dr.rank === 1 ? '🥇' : dr.rank === 2 ? '🥈' : dr.rank === 3 ? '🥉' : '#' + dr.rank}</b></span>
+                    ${renderAvatarHtml(safeDisplayName(dr.displayName), dr.avatarUrl, '')}
+                    <span><b>${esc(safeDisplayName(dr.displayName))}</b>${dr.isMe ? ' <span class="chip blue">Вы</span>' : ''}</span>
+                  </div>
+                  <div class="row-wrap" style="gap:8px">
+                    <span class="text-sm text-soft">Суть ${dr.openPct}% · Блиц ${dr.blitzOk ? '✓' : '×'}</span>
+                    <span class="chip ${dr.score >= 80 ? 'green' : dr.score >= 50 ? 'amber' : ''}">${dr.score}/100</span>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        ` : `<div class="text-sm text-soft mt-12">Сегодня ещё никто не сдал билет дня — станьте первым!</div>`}
+      </div>
+    ` : '';
+
     root.innerHTML = `
       <div class="stack-16">
         <div class="card hero-card">
@@ -879,7 +1019,8 @@
             <p>${advice}</p>
             <div class="row-wrap">
               <button class="btn btn-primary" id="heroExamBtn">Вытянуть билет (2 вопроса + 1 практика)</button>
-              <button class="btn" id="heroTheoryBtn">Тренировать ответы (22)</button>
+              <button class="btn" id="heroWeakBtn">Повторить слабые места</button>
+              <button class="btn" id="heroTheoryBtn">Все билеты (22)</button>
               <button class="btn" id="heroPracticeBtn">Решать подсети</button>
             </div>
           </div>
@@ -894,12 +1035,12 @@
           <div class="card stat-card">
             <span class="stat-label">Подсети и VLSM (вес 25%)</span>
             <span class="stat-value">${r.practicalSolved}/${r.totalPractical}</span>
-            <span class="stat-sub">Официальных задач + ${state.randomPracticalCount || 0} трен.</span>
+            <span class="stat-sub">Официальных + ${r.customSolved}/${r.totalCustom} доп. · ${state.randomPracticalCount || 0} трен.</span>
           </div>
           <div class="card stat-card">
             <span class="stat-label">CLI-лабы (вес 10%)</span>
             <span class="stat-value">${r.cliSolved}/${r.totalCli}</span>
-            <span class="stat-sub">Cisco IOS + FTP/TFTP</span>
+            <span class="stat-sub">Баги Cisco: ${r.bugsSolved}/${r.totalBugs}</span>
           </div>
           <div class="card stat-card">
             <span class="stat-label">Сдано билетов (2+1)</span>
@@ -907,6 +1048,8 @@
             <span class="stat-sub">${state.examHistory.length ? `Последний: ${state.examHistory[0].pct}% (${state.examHistory[0].label})` : 'Проверьте себя в реальном формате'}</span>
           </div>
         </div>
+
+        ${dailyCardHtml}
 
         <div class="card">
           <div class="card-header">
@@ -969,11 +1112,66 @@
       </div>
     `;
 
-    $('#heroTheoryBtn').onclick = () => navigate('theory');
+    $('#heroTheoryBtn').onclick = () => { ui.theoryOnlyWeak = false; navigate('theory'); };
+    if ($('#heroWeakBtn')) $('#heroWeakBtn').onclick = () => openWeakTheoryReview();
     $('#heroExamBtn').onclick = () => navigate('exam');
     $('#histExamBtn').onclick = () => navigate('exam');
     $('#heroPracticeBtn').onclick = () => navigate('practice');
     $('#drillWeakBtn').onclick = () => startWeakQuiz();
+
+    if ($('#dailyToggleBtn')) {
+      $('#dailyToggleBtn').onclick = () => {
+        ui.dailyOpen = !ui.dailyOpen;
+        render();
+      };
+    }
+    if ($('#dailyAnswerTa')) {
+      $('#dailyAnswerTa').oninput = e => {
+        ui.dailyAnswer = e.target.value;
+        const wc = $('#dailyWc');
+        if (wc) wc.textContent = `Слов: ${countWords(ui.dailyAnswer)}`;
+      };
+      bindMicButtons(root, (_k, spoken) => {
+        const ta = $('#dailyAnswerTa');
+        const next = window.VoiceDictation && VoiceDictation.appendSpoken
+          ? VoiceDictation.appendSpoken(ui.dailyAnswer || '', spoken)
+          : ((ui.dailyAnswer.trim() ? ui.dailyAnswer.trim() + ' ' : '') + String(spoken || '').trim());
+        ui.dailyAnswer = next;
+        if (ta) ta.value = next;
+        const wc = $('#dailyWc');
+        if (wc) wc.textContent = `Слов: ${countWords(ui.dailyAnswer)}`;
+      });
+    }
+    const syncDailyBlitz = () => {
+      if ($('#dBlitzMask')) ui.dailyBlitzAns.mask = $('#dBlitzMask').value;
+      if ($('#dBlitzNet')) ui.dailyBlitzAns.net = $('#dBlitzNet').value;
+      if ($('#dBlitzFirst')) ui.dailyBlitzAns.first = $('#dBlitzFirst').value;
+      if ($('#dBlitzLast')) ui.dailyBlitzAns.last = $('#dBlitzLast').value;
+      if ($('#dBlitzBcast')) ui.dailyBlitzAns.broadcast = $('#dBlitzBcast').value;
+      if ($('#dBlitzHosts')) ui.dailyBlitzAns.hosts = $('#dBlitzHosts').value;
+    };
+    ['#dBlitzMask', '#dBlitzNet', '#dBlitzFirst', '#dBlitzLast', '#dBlitzBcast', '#dBlitzHosts'].forEach(sel => {
+      const el = $(sel);
+      if (el) el.oninput = syncDailyBlitz;
+    });
+    if ($('#dailySubmitBtn') && dailySpec && dTopic && dBlitz) {
+      $('#dailySubmitBtn').onclick = async () => {
+        syncDailyBlitz();
+        const btn = $('#dailySubmitBtn');
+        btn.disabled = true;
+        btn.textContent = 'Проверяем…';
+        const grade = AnswerGrader.gradeOpenAnswer(dTopic.id, ui.dailyAnswer || '');
+        const bRes = SubnetEngine.checkBlitzAnswer(dBlitz, ui.dailyBlitzAns);
+        ui.dailyGrade = grade;
+        ui.dailyBlitzAns.result = bRes;
+        if ((ui.dailyAnswer || '').trim()) Store.recordOpenAnswer(dTopic.id, grade.pct);
+        if (bRes.ok && !dailyMe) Store.incBlitzSubnet();
+        const saveRes = await Store.submitDailyChallenge(dailySpec.day, dTopic.id, grade.pct, bRes.ok);
+        if (!saveRes.ok) toast(saveRes.error, 4500);
+        else toast(saveRes.keptBest ? `Сохранено лучшее: ${saveRes.score}/100` : `Билет дня сдан: ${saveRes.score}/100!`);
+        if (currentView === 'dashboard') render();
+      };
+    }
 
     $$('[data-open-topic]', root).forEach(btn => {
       btn.onclick = () => openTheoryTopic(Number(btn.dataset.openTopic));
@@ -1275,9 +1473,34 @@
   // =========================================================
   // 3. THEORY TICKETS (22)
   // =========================================================
+  function openWeakTheoryReview() {
+    const scored = THEORY_DATA.map(t => ({ id: t.id, s: Store.getTopicScore(t.id) }));
+    const weakMid = scored.filter(x => x.s.status === 'weak' || x.s.status === 'mid')
+      .sort((a, b) => (a.s.pct ?? 50) - (b.s.pct ?? 50));
+    const untested = scored.filter(x => x.s.status === 'none');
+    const targets = weakMid.length ? weakMid : untested;
+    if (!targets.length) {
+      toast('Слабых мест нет — все 22 билета на уровне «Уверенно» (≥75%)!');
+      ui.theoryOnlyWeak = false;
+      navigate('theory');
+      return;
+    }
+    ui.theoryModule = 'all';
+    ui.theoryStatus = 'all';
+    ui.theorySearch = '';
+    ui.theoryOnlyWeak = true;
+    ui.theoryExpanded = new Set(targets.slice(0, 4).map(x => x.id));
+    ui.theoryRevealed = new Set();
+    toast(weakMid.length
+      ? `Отфильтровано слабых/средних тем: ${weakMid.length}`
+      : `Слабых нет — показаны непроверенные темы: ${untested.length}`);
+    navigate('theory');
+  }
+
   function openTheoryTopic(topicId) {
     ui.theoryModule = 'all';
     ui.theoryStatus = 'all';
+    ui.theoryOnlyWeak = false;
     ui.theorySearch = '';
     ui.theoryExpanded.add(topicId);
     ui.theoryRevealed.add(topicId);
@@ -1291,9 +1514,16 @@
   function renderTheory(root) {
     const state = Store.get();
     const q = ui.theorySearch.trim().toLowerCase();
+    const hasWeakOrMid = THEORY_DATA.some(t => {
+      const st = Store.getTopicScore(t.id).status;
+      return st === 'weak' || st === 'mid';
+    });
     const filtered = THEORY_DATA.filter(t => {
       if (ui.theoryModule !== 'all' && String(t.module) !== ui.theoryModule) return false;
       const st = Store.getTopicScore(t.id).status;
+      if (ui.theoryOnlyWeak) {
+        if (hasWeakOrMid ? !(st === 'weak' || st === 'mid') : st !== 'none') return false;
+      }
       if (ui.theoryStatus !== 'all' && st !== ui.theoryStatus) return false;
       if (q) {
         const hay = `${t.id} ${t.title} ${t.tags.join(' ')} ${t.summary} ${t.source}`.toLowerCase();
@@ -1304,6 +1534,12 @@
 
     root.innerHTML = `
       <div class="stack-16">
+        ${ui.theoryOnlyWeak ? `
+          <div class="theory-weak-banner">
+            <span><b>Режим «Повторить слабые места»</b> — ${hasWeakOrMid ? 'показаны только слабые (<45%) и средние (45–74%) билеты' : 'слабых тем нет, показаны непроверенные билеты'} (${filtered.length} шт.).</span>
+            <button type="button" class="btn btn-sm" id="clearWeakFilterBtn">Показать все 22</button>
+          </div>
+        ` : ''}
         <div class="card">
           <div class="row-wrap" style="justify-content:space-between">
             <div class="tabs">
@@ -1427,7 +1663,10 @@
       </div>
     `;
 
-    $$('[data-mod]', root).forEach(b => b.onclick = () => { ui.theoryModule = b.dataset.mod; render(); });
+    if ($('#clearWeakFilterBtn')) {
+      $('#clearWeakFilterBtn').onclick = () => { ui.theoryOnlyWeak = false; render(); };
+    }
+    $$('[data-mod]', root).forEach(b => b.onclick = () => { ui.theoryModule = b.dataset.mod; ui.theoryOnlyWeak = false; render(); });
     $('#oralToggle').onchange = e => { ui.theoryOralMode = e.target.checked; render(); };
     $('#theoryStatus').onchange = e => { ui.theoryStatus = e.target.value; render(); };
     $('#theorySearch').oninput = e => {
@@ -1980,13 +2219,143 @@
 
   function renderCli(root) {
     if (!ui.cliChips.length) initCliLab(ui.cliLabId);
+    const state = Store.get();
+    const bugs = window.CONFIG_BUGS || [];
+    const cliDoneCount = CLI_LABS.filter(l => state.cliCompleted[l.id] && state.cliCompleted[l.id].completed).length;
+    const bugsDoneCount = bugs.filter(b => state.configBugsSolved && state.configBugsSolved[b.id] && state.configBugsSolved[b.id].solved).length;
+
+    const topSwitchHtml = `
+      <div class="card">
+        <div class="tabs">
+          <button type="button" class="tab-btn ${ui.cliViewMode === 'labs' ? 'active' : ''}" data-cli-view="labs">💻 CLI-лабораторные (${cliDoneCount}/${CLI_LABS.length})</button>
+          <button type="button" class="tab-btn ${ui.cliViewMode === 'bugs' ? 'active' : ''}" data-cli-view="bugs">🕵️ Найди ошибку в конфиге (${bugsDoneCount}/${bugs.length})</button>
+        </div>
+      </div>
+    `;
+
+    if (ui.cliViewMode === 'bugs' && bugs.length) {
+      const idx = Math.max(0, Math.min(bugs.length - 1, ui.bugIdx || 0));
+      const bug = bugs[idx];
+      const solvedMap = state.configBugsSolved || {};
+      const sel = ui.bugSelected instanceof Set ? ui.bugSelected : new Set();
+      const bugSet = new Set(bug.bugLines);
+      const exactMatch = ui.bugChecked && sel.size === bugSet.size && Array.from(sel).every(i => bugSet.has(i));
+
+      root.innerHTML = `
+        <div class="stack-16">
+          ${topSwitchHtml}
+          <div class="card">
+            <div class="tabs mb-12">
+              ${bugs.map((b, i) => {
+                const isDone = solvedMap[b.id] && solvedMap[b.id].solved;
+                return `<button type="button" class="tab-btn ${i === idx ? 'active' : ''} ${isDone ? 'solved' : ''}" data-bug-idx="${i}">#${b.num} (Q${b.topicId})</button>`;
+              }).join('')}
+            </div>
+            <div class="row-wrap" style="justify-content:space-between">
+              <div>
+                <h3 class="card-title">Задача #${bug.num}: ${esc(bug.title)}</h3>
+                <p class="card-subtitle">${esc(bug.prompt)} <b>Нужно отметить строк: ${bug.bugLines.length}.</b></p>
+              </div>
+              <span class="chip ${solvedMap[bug.id] && solvedMap[bug.id].solved ? 'green' : 'blue'}">${solvedMap[bug.id] && solvedMap[bug.id].solved ? 'Решено' : `Q${bug.topicId}`}</span>
+            </div>
+          </div>
+
+          <div class="terminal-shell">
+            <div class="terminal-top">
+              <span class="t-dot r"></span><span class="t-dot y"></span><span class="t-dot g"></span>
+              <span style="margin-left:6px">cisco-bug-hunt-${bug.num}.cfg — нажмите на ошибочные строки</span>
+            </div>
+            <div class="bug-terminal-lines">
+              ${bug.lines.map((line, i) => {
+                const isSel = sel.has(i);
+                const isBug = bugSet.has(i);
+                let cls = '';
+                let tag = '';
+                if (ui.bugChecked) {
+                  if (isSel && isBug) { cls = 'hit'; tag = '<span class="bug-line-tag" style="background:rgba(16,185,129,.35)">✓ Ошибка найдена</span>'; }
+                  else if (isSel && !isBug) { cls = 'miss'; tag = '<span class="bug-line-tag" style="background:rgba(239,68,68,.35)">✗ Тут верно</span>'; }
+                  else if (!isSel && isBug && ui.bugShowFix) { cls = 'reveal'; tag = '<span class="bug-line-tag" style="background:rgba(245,158,11,.35)">! Пропущено</span>'; }
+                } else if (isSel) {
+                  cls = 'selected';
+                  tag = '<span class="bug-line-tag" style="background:rgba(59,130,246,.35)">Выбрано</span>';
+                }
+                return `<button type="button" class="bug-line ${cls}" data-bug-line="${i}"><span class="bug-line-num">${i + 1}</span><span>${esc(line)}</span>${tag}</button>`;
+              }).join('')}
+            </div>
+          </div>
+
+          <div class="row-wrap">
+            <button type="button" class="btn btn-primary" id="bugCheckBtn" ${sel.size === 0 ? 'disabled' : ''}>Проверить (${sel.size}/${bug.bugLines.length})</button>
+            <button type="button" class="btn btn-sm" id="bugRevealBtn">${ui.bugShowFix ? 'Скрыть исправление' : 'Показать исправление'}</button>
+            <button type="button" class="btn btn-sm" id="bugResetBtn">Сбросить выбор</button>
+            <button type="button" class="btn btn-sm" id="bugNextBtn">Следующая →</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="bugOpenTheoryBtn">Конспект Q${bug.topicId}</button>
+          </div>
+
+          ${ui.bugChecked ? `
+            <div class="result-box ${exactMatch ? 'ok' : 'bad'}">
+              <strong>${exactMatch ? 'Отлично! Все ошибочные строки найдены точно.' : 'Не совсем точно — посмотрите подсветку строк или откройте исправление.'}</strong>
+              ${(exactMatch || ui.bugShowFix) ? `<div class="mt-8">${esc(bug.explanation)}</div>` : ''}
+            </div>
+          ` : ''}
+
+          ${ui.bugShowFix ? `
+            <div class="card">
+              <strong style="display:block; margin-bottom:6px">Как исправить:</strong>
+              <pre class="code-block" style="margin:0">${esc(bug.fix)}</pre>
+              ${!ui.bugChecked ? `<div class="text-sm text-muted mt-8">${esc(bug.explanation)}</div>` : ''}
+            </div>
+          ` : ''}
+        </div>
+      `;
+
+      $$('[data-cli-view]', root).forEach(b => b.onclick = () => { ui.cliViewMode = b.dataset.cliView; render(); });
+      $$('[data-bug-idx]', root).forEach(b => b.onclick = () => {
+        ui.bugIdx = Number(b.dataset.bugIdx);
+        ui.bugSelected = new Set();
+        ui.bugChecked = false;
+        ui.bugShowFix = false;
+        render();
+      });
+      $$('[data-bug-line]', root).forEach(b => b.onclick = () => {
+        const li = Number(b.dataset.bugLine);
+        if (ui.bugSelected.has(li)) ui.bugSelected.delete(li);
+        else ui.bugSelected.add(li);
+        ui.bugChecked = false;
+        render();
+      });
+      $('#bugCheckBtn').onclick = () => {
+        ui.bugChecked = true;
+        const ok = ui.bugSelected.size === bugSet.size && Array.from(ui.bugSelected).every(i => bugSet.has(i));
+        if (Store.markConfigBugSolved) Store.markConfigBugSolved(bug.id, ok);
+        if (ok) {
+          ui.bugShowFix = true;
+          toast(`Задача #${bug.num} решена верно!`);
+        } else {
+          toast('Проверьте выделенные строки — попробуйте ещё раз');
+        }
+        render();
+      };
+      $('#bugRevealBtn').onclick = () => { ui.bugShowFix = !ui.bugShowFix; render(); };
+      $('#bugResetBtn').onclick = () => { ui.bugSelected = new Set(); ui.bugChecked = false; ui.bugShowFix = false; render(); };
+      $('#bugNextBtn').onclick = () => {
+        ui.bugIdx = (idx + 1) % bugs.length;
+        ui.bugSelected = new Set();
+        ui.bugChecked = false;
+        ui.bugShowFix = false;
+        render();
+      };
+      $('#bugOpenTheoryBtn').onclick = () => openTheoryTopic(bug.topicId);
+      return;
+    }
+
     const lab = CLI_LABS.find(l => l.id === ui.cliLabId) || CLI_LABS[0];
     const done = ui.cliStep >= lab.steps.length;
     const cur = done ? null : lab.steps[ui.cliStep];
-    const state = Store.get();
 
     root.innerHTML = `
       <div class="stack-16">
+        ${topSwitchHtml}
         <div class="card">
           <div class="tabs mb-12">
             ${CLI_LABS.map(l => {
@@ -2057,6 +2426,7 @@
     const tb = $('#termBody');
     if (tb) tb.scrollTop = tb.scrollHeight;
 
+    $$('[data-cli-view]', root).forEach(b => b.onclick = () => { ui.cliViewMode = b.dataset.cliView; render(); });
     $$('[data-lab]', root).forEach(b => b.onclick = () => { initCliLab(b.dataset.lab); render(); });
     $$('[data-cmode]', root).forEach(b => b.onclick = () => { ui.cliMode = b.dataset.cmode; render(); });
     $('#cliRestartBtn').onclick = () => { initCliLab(lab.id); render(); };
@@ -2200,18 +2570,106 @@
   // =========================================================
   // 7. CHEAT SHEET
   // =========================================================
+  function parseSubnetCalcInput(raw) {
+    const clean = String(raw || '').trim().replace(/\s+/g, ' ');
+    let ipPart = '';
+    let maskPart = '';
+    if (clean.includes('/')) {
+      const [a, b] = clean.split('/');
+      ipPart = a.trim();
+      maskPart = '/' + (b || '').trim();
+    } else if (clean.includes(' ')) {
+      const parts = clean.split(' ');
+      ipPart = parts[0].trim();
+      maskPart = parts[1].trim();
+    } else {
+      return { error: 'Введите в формате IP/префикс (например, 192.168.10.42/26) или IP маска (10.5.0.1 255.255.252.0).' };
+    }
+    const ipInt = SubnetEngine.parseIp(ipPart);
+    if (ipInt === null) return { error: `Некорректный IPv4-адрес: «${ipPart}».` };
+    const pfx = SubnetEngine.maskStrToPrefix(maskPart);
+    if (pfx === null) return { error: `Некорректная маска или префикс: «${maskPart}».` };
+
+    const maskInt = pfx === 0 ? 0 : (0xffffffff << (32 - pfx)) >>> 0;
+    const wildInt = (~maskInt) >>> 0;
+    const netInt = (ipInt & maskInt) >>> 0;
+    const size = Math.pow(2, 32 - pfx);
+    const bcastInt = (netInt + size - 1) >>> 0;
+    const firstInt = pfx >= 31 ? netInt : (netInt + 1) >>> 0;
+    const lastInt = pfx >= 31 ? bcastInt : (bcastInt - 1) >>> 0;
+    const usable = pfx === 32 ? 1 : (pfx === 31 ? 2 : size - 2);
+    const maskBin = maskInt.toString(2).padStart(32, '0').match(/.{8}/g).join('.');
+    const cls = SubnetEngine.getIpClass(SubnetEngine.ipToStr(ipInt));
+    return {
+      ip: SubnetEngine.ipToStr(ipInt),
+      prefix: pfx,
+      cls: cls ? cls.cls : '—',
+      mask: SubnetEngine.ipToStr(maskInt),
+      wildcard: SubnetEngine.ipToStr(wildInt),
+      net: SubnetEngine.ipToStr(netInt),
+      first: SubnetEngine.ipToStr(firstInt),
+      last: SubnetEngine.ipToStr(lastInt),
+      broadcast: SubnetEngine.ipToStr(bcastInt),
+      size,
+      usable,
+      maskBin
+    };
+  }
+
+  function renderSubnetCalcResultHtml(raw) {
+    const r = parseSubnetCalcInput(raw);
+    if (r.error) return `<div class="result-box bad mt-12">${esc(r.error)}</div>`;
+    return `
+      <div class="calc-grid mt-12">
+        <div class="calc-stat"><span>Адрес сети</span><strong>${esc(r.net)}/${r.prefix}</strong></div>
+        <div class="calc-stat"><span>Маска подсети</span><strong>${esc(r.mask)}</strong></div>
+        <div class="calc-stat"><span>Wildcard (ACL / OSPF)</span><strong>${esc(r.wildcard)}</strong></div>
+        <div class="calc-stat"><span>Первый хост</span><strong>${esc(r.first)}</strong></div>
+        <div class="calc-stat"><span>Последний хост</span><strong>${esc(r.last)}</strong></div>
+        <div class="calc-stat"><span>Broadcast</span><strong>${esc(r.broadcast)}</strong></div>
+        <div class="calc-stat"><span>Всего адресов / хостов</span><strong>${r.size.toLocaleString('ru-RU')} / ${r.usable.toLocaleString('ru-RU')}</strong></div>
+        <div class="calc-stat"><span>Класс IPv4</span><strong>${esc(r.cls)}</strong></div>
+      </div>
+      <div class="calc-stat mt-8"><span>Двоичная маска</span><strong>${esc(r.maskBin)}</strong></div>
+    `;
+  }
+
   function renderCheatsheet(root) {
     const cs = PRACTICAL_DATA.cheatSheet;
     root.innerHTML = `
       <div class="stack-16">
+        <div class="print-only-header">
+          <strong style="font-size:14px">Сетевой Экзамен — Шпаргалка (22 вопроса)</strong>
+          <span>${esc(new Date().toLocaleDateString('ru-RU'))}</span>
+        </div>
+
         <div class="card no-print">
           <div class="row-wrap" style="justify-content:space-between">
             <div>
               <h3 class="card-title">Сводная шпаргалка по всем 22 вопросам</h3>
               <p class="card-subtitle">Самое важное на одном экране: порты, уровни, маски, AD, формулы, STP, EtherChannel и ACL</p>
             </div>
-            <button class="btn btn-primary btn-sm" id="printCheatBtn">Распечатать / Сохранить PDF</button>
+            <button class="btn btn-primary btn-sm" id="printCheatBtn">🖨️ Печать / PDF (2 стр. A4)</button>
           </div>
+        </div>
+
+        <div class="card no-print">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Калькулятор подсетей (только для проверки)</h3>
+              <p class="card-subtitle">Недоступен в режиме экзаменационного билета (2+1) — используйте для самопроверки дома</p>
+            </div>
+            <div class="row-wrap" style="gap:5px">
+              <button type="button" class="btn btn-sm" data-calc-ex="192.168.10.42/26">/26</button>
+              <button type="button" class="btn btn-sm" data-calc-ex="172.16.5.200/22">/22</button>
+              <button type="button" class="btn btn-sm" data-calc-ex="10.0.0.14 255.255.255.252">/30</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="subnetCalcInput">IP/префикс или IP маска</label>
+            <input id="subnetCalcInput" class="input mono" type="text" value="${esc(ui.calcInput)}" placeholder="Например: 192.168.10.42/26 или 10.1.2.3 255.255.252.0" />
+          </div>
+          <div id="subnetCalcOut">${renderSubnetCalcResultHtml(ui.calcInput)}</div>
         </div>
 
         <div class="cheat-grid">
@@ -2236,7 +2694,7 @@
             </div>
           </div>
 
-          <div class="card cheat-card full">
+          <div class="card cheat-card full print-page-break">
             <h3 class="card-title mb-12">Модели OSI ↔ TCP/IP ↔ PDU ↔ Протоколы</h3>
             <div class="table-wrap"><table class="data-table"><thead><tr><th>№</th><th>OSI</th><th>TCP/IP</th><th>PDU</th><th>Примеры / устройства</th></tr></thead><tbody>
               ${cs.osi.map(r => `<tr><td class="mono"><b>${r[0]}</b></td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td><td>${r[4]}</td></tr>`).join('')}
@@ -2276,6 +2734,19 @@
       </div>
     `;
     $('#printCheatBtn').onclick = () => window.print();
+    const calcInp = $('#subnetCalcInput');
+    const calcOut = $('#subnetCalcOut');
+    if (calcInp && calcOut) {
+      calcInp.oninput = () => {
+        ui.calcInput = calcInp.value;
+        calcOut.innerHTML = renderSubnetCalcResultHtml(ui.calcInput);
+      };
+      $$('[data-calc-ex]', root).forEach(b => b.onclick = () => {
+        ui.calcInput = b.dataset.calcEx;
+        calcInp.value = ui.calcInput;
+        calcOut.innerHTML = renderSubnetCalcResultHtml(ui.calcInput);
+      });
+    }
   }
 
   // =========================================================
@@ -2754,6 +3225,36 @@
           </div>
         </div>
 
+        ${(() => {
+          const lbRows = Store.getLeaderboard ? Store.getLeaderboard() : [];
+          const myLb = lbRows.find(x => x.isMe);
+          const ach = Store.computeAchievementsFor ? Store.computeAchievementsFor(data, myLb ? myLb.rank : 0) : [];
+          if (!ach.length) return '';
+          const unlockedCnt = ach.filter(a => a.unlocked).length;
+          return `
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Достижения и значки</h3>
+                  <p class="card-subtitle">Открываются автоматически за теорию, практику, блиц, поиск багов Cisco и место в рейтинге</p>
+                </div>
+                <span class="chip ${unlockedCnt === ach.length ? 'green' : 'blue'}">${unlockedCnt} / ${ach.length}</span>
+              </div>
+              <div class="ach-grid">
+                ${ach.map(a => `
+                  <div class="ach-badge ${a.unlocked ? 'unlocked' : ''}" title="${esc(a.desc)}">
+                    <span class="ach-icon">${a.icon}</span>
+                    <div class="ach-info">
+                      <strong>${esc(a.title)}</strong>
+                      <span>${esc(a.desc)}</span>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          `;
+        })()}
+
         <div class="grid-2">
           <div class="card">
             <h3 class="card-title mb-12">Смена никнейма</h3>
@@ -3034,6 +3535,14 @@
                         <div class="lb-user-cell">
                           ${renderAvatarHtml(name, r.avatarUrl, avCls)}
                           <b>${esc(name)}</b>
+                          ${(() => {
+                            const b = [];
+                            if (r.overall >= 100) b.push('<span title="Абсолют 100%">💯</span>');
+                            if (r.covered >= totalTheory) b.push('<span title="Все 22 билета пройдены">📚</span>');
+                            if (r.practicalSolved >= totalPractical) b.push('<span title="Все 6 задач PDF решены">🧮</span>');
+                            if (r.cliSolved >= totalCli) b.push('<span title="Все 7 CLI-лаб пройдены">💻</span>');
+                            return b.length ? `<span class="lb-mini-badges">${b.join('')}</span>` : '';
+                          })()}
                           ${r.isMe ? '<span class="chip blue">Вы</span>' : ''}
                           ${r.isAdmin ? '<span class="chip amber">Админ</span>' : ''}
                         </div>
@@ -3080,11 +3589,45 @@
   // =========================================================
   // 9c. COMMUNITY CHAT
   // =========================================================
+  function renderChatPinBannerHtml() {
+    const pinned = Store.getChatPinned ? Store.getChatPinned() : null;
+    if (!pinned) return '';
+    return `
+      <div class="chat-pin-banner">
+        <div class="chat-pin-text" title="${esc(pinned.message)}">
+          <span>📌 <b>${esc(safeDisplayName(pinned.authorName))}:</b> ${esc(pinned.message)}</span>
+        </div>
+        ${Store.isAdmin() ? `<button type="button" class="btn btn-sm" id="chatUnpinBannerBtn" style="padding:2px 8px;font-size:11.5px">Открепить</button>` : ''}
+      </div>
+    `;
+  }
+
+  function updateChatHeaderMetaDom() {
+    const onlineEl = $('#chatOnlinePill');
+    if (onlineEl) {
+      const cnt = Store.getChatOnlineCount ? Store.getChatOnlineCount() : 0;
+      onlineEl.innerHTML = `<span class="online-dot"></span><span>Онлайн: ${cnt}</span>`;
+    }
+    const pinWrap = $('#chatPinBannerWrap');
+    if (pinWrap) {
+      pinWrap.innerHTML = renderChatPinBannerHtml();
+      const ub = $('#chatUnpinBannerBtn');
+      if (ub) ub.onclick = async () => {
+        const pinned = Store.getChatPinned ? Store.getChatPinned() : null;
+        if (!pinned) return;
+        const res = await Store.adminTogglePinChat(pinned.id, false);
+        if (!res.ok) toast(res.error, 4500);
+        else { toast('Закреп снят'); updateChatHeaderMetaDom(); updateChatListDom(false); }
+      };
+    }
+  }
+
   function renderChatMessagesHtml() {
     const msgs = Store.getChatMessages ? Store.getChatMessages() : [];
     const loading = Store.isChatLoading ? Store.isChatLoading() : false;
     const err = Store.getChatError ? Store.getChatError() : '';
     const isAdminFlag = Store.isAdmin();
+    const emojis = Store.CHAT_EMOJIS || ['👍', '🔥', '❤️', '😂', '👏'];
 
     if (!msgs.length) {
       if (loading) return '<div class="empty-state">Загрузка сообщений…</div>';
@@ -3094,17 +3637,26 @@
     return msgs.map(m => {
       const name = safeDisplayName(m.authorName);
       const canDel = m.isMine || isAdminFlag;
+      const reacts = Array.isArray(m.reactions) ? m.reactions : [];
       return `
-        <div class="chat-msg ${m.isMine ? 'mine' : ''}">
+        <div class="chat-msg ${m.isMine ? 'mine' : ''} ${m.isPinned ? 'pinned' : ''}">
           ${renderAvatarHtml(name, m.authorAvatar, m.authorIsAdmin ? 'admin' : '')}
           <div class="chat-bubble">
             <div class="chat-bubble-meta">
               <strong>${esc(name)}</strong>
               ${m.authorIsAdmin ? '<span class="chip amber" style="padding:1px 6px;font-size:10px">Админ</span>' : ''}
+              ${m.isPinned ? '<span title="Закреплено">📌</span>' : ''}
               <span>${esc(fmtDate(m.createdAt))}</span>
+              ${isAdminFlag ? `<button type="button" class="chat-pin-btn" data-chat-pin="${esc(m.id)}" data-chat-pin-val="${m.isPinned ? '0' : '1'}" title="${m.isPinned ? 'Открепить' : 'Закрепить сообщение'}" aria-label="Закрепить">📌</button>` : ''}
               ${canDel ? `<button type="button" class="chat-del-btn" data-chat-del="${esc(m.id)}" title="Удалить сообщение" aria-label="Удалить">✕</button>` : ''}
             </div>
             <div class="chat-bubble-text">${esc(m.message)}</div>
+            <div class="chat-reactions">
+              ${reacts.map(rc => `<button type="button" class="chat-react-btn ${rc.mine ? 'active' : ''}" data-chat-react="${esc(m.id)}" data-chat-emoji="${esc(rc.emoji)}">${rc.emoji} <span>${rc.count}</span></button>`).join('')}
+              <span class="chat-react-add" aria-label="Добавить реакцию">
+                ${emojis.filter(em => !reacts.some(rc => rc.emoji === em)).map(em => `<button type="button" class="chat-react-quick" data-chat-react="${esc(m.id)}" data-chat-emoji="${em}" title="Поставить ${em}">${em}</button>`).join('')}
+              </span>
+            </div>
           </div>
         </div>
       `;
@@ -3121,7 +3673,26 @@
       if (!confirm('Удалить это сообщение?')) return;
       const res = await Store.deleteChatMessage(id);
       if (!res.ok) toast(res.error, 4500);
-      else updateChatListDom(false);
+      else { updateChatHeaderMetaDom(); updateChatListDom(false); }
+    });
+    $$('[data-chat-pin]', box).forEach(btn => btn.onclick = async () => {
+      const id = btn.dataset.chatPin;
+      const pin = btn.dataset.chatPinVal === '1';
+      const res = await Store.adminTogglePinChat(id, pin);
+      if (!res.ok) toast(res.error, 4500);
+      else {
+        toast(pin ? 'Сообщение закреплено' : 'Закреп снят');
+        updateChatHeaderMetaDom();
+        updateChatListDom(false);
+      }
+    });
+    $$('[data-chat-react]', box).forEach(btn => btn.onclick = async () => {
+      const id = btn.dataset.chatReact;
+      const em = btn.dataset.chatEmoji;
+      btn.disabled = true;
+      const res = await Store.toggleChatReaction(id, em);
+      if (!res.ok) toast(res.error, 4000);
+      updateChatListDom(false);
     });
     const cnt = $('#chatCountLabel');
     if (cnt) cnt.textContent = `Сообщений: ${(Store.getChatMessages ? Store.getChatMessages().length : 0)}`;
@@ -3130,18 +3701,23 @@
 
   function renderChat(root) {
     const msgs = Store.getChatMessages ? Store.getChatMessages() : [];
+    const onlineCnt = Store.getChatOnlineCount ? Store.getChatOnlineCount() : 0;
     root.innerHTML = `
       <div class="card chat-shell">
         <div class="chat-head">
           <div>
-            <strong style="font-size:15px">Общий чат участников</strong>
+            <div class="row-wrap" style="gap:8px">
+              <strong style="font-size:15px">Общий чат участников</strong>
+              <span class="online-pill" id="chatOnlinePill"><span class="online-dot"></span><span>Онлайн: ${onlineCnt}</span></span>
+            </div>
             <div class="text-sm text-soft" id="chatCountLabel">Сообщений: ${msgs.length}</div>
           </div>
           <div class="row-wrap" style="gap:6px">
-            <span class="text-sm text-soft">Автообновление: каждые 12 сек</span>
+            <span class="text-sm text-soft">Автообновление: 12 сек</span>
             <button type="button" class="btn btn-sm" id="chatRefreshBtn">Обновить</button>
           </div>
         </div>
+        <div id="chatPinBannerWrap">${renderChatPinBannerHtml()}</div>
         <div class="chat-messages" id="chatMessagesBox">${renderChatMessagesHtml()}</div>
         <form class="chat-composer" id="chatForm">
           <div class="chat-composer-row">
@@ -3149,25 +3725,29 @@
             <button type="submit" class="btn btn-primary" id="chatSendBtn">Отправить</button>
           </div>
           <div class="row-wrap" style="justify-content:space-between">
-            <span class="text-sm text-soft">Писать могут все участники${Store.isAdmin() ? ' · вы можете удалять любые сообщения' : ''}</span>
+            <span class="text-sm text-soft">Писать и ставить реакции могут все участники${Store.isAdmin() ? ' · вы можете закреплять и удалять сообщения' : ''}</span>
             <span class="text-sm text-soft mono" id="chatCharCount">${ui.chatDraft.length}/600</span>
           </div>
         </form>
       </div>
     `;
 
+    updateChatHeaderMetaDom();
     updateChatListDom(true);
     $('#chatRefreshBtn').onclick = async () => {
       const b = $('#chatRefreshBtn');
       b.disabled = true;
       b.textContent = 'Обновляем…';
       try {
-        await Store.refreshChat(false);
+        await Promise.all([Store.refreshChat(false), Store.refreshChatMeta ? Store.refreshChatMeta() : Promise.resolve()]);
+        if (Store.markChatSeen) Store.markChatSeen();
       } catch (e) {
         toast(e && e.message ? e.message : 'Ошибка обновления чата', 4500);
       }
       if (currentView === 'chat') {
+        updateChatHeaderMetaDom();
         updateChatListDom(true);
+        updateChatUnreadBadge();
         const b2 = $('#chatRefreshBtn');
         if (b2) { b2.disabled = false; b2.textContent = 'Обновить'; }
       }
@@ -3226,6 +3806,8 @@
         ${items.map(r => {
           const name = safeDisplayName(r.authorName);
           const canDel = r.isMine || isAdminFlag;
+          const isEditing = ui.revEditingId === r.id;
+          const isEdited = r.updatedAt && r.createdAt && ((Date.parse(r.updatedAt) - Date.parse(r.createdAt)) > 5000);
           return `
             <div class="review-card">
               <div class="review-head">
@@ -3237,15 +3819,29 @@
                       ${r.isMine ? '<span class="chip blue">Вы</span>' : ''}
                       ${r.authorIsAdmin ? '<span class="chip amber">Админ</span>' : ''}
                     </div>
-                    <div class="text-sm text-soft">${esc(fmtDate(r.createdAt))}</div>
+                    <div class="text-sm text-soft">${esc(fmtDate(r.createdAt))}${isEdited ? ' · (изм.)' : ''}</div>
                   </div>
                 </div>
-                <div class="row-wrap" style="gap:10px">
+                <div class="row-wrap" style="gap:8px">
                   <span class="reviews-stars" title="${r.rating} из 5">${starsText(r.rating)}</span>
+                  ${r.isMine && !isEditing ? `<button type="button" class="btn btn-sm" data-rev-edit="${esc(r.id)}">Изменить</button>` : ''}
                   ${canDel ? `<button type="button" class="btn btn-sm btn-danger" data-rev-del="${esc(r.id)}">Удалить</button>` : ''}
                 </div>
               </div>
-              <div class="review-text">${esc(r.text)}</div>
+              ${isEditing ? `
+                <form class="review-edit-form" data-rev-edit-form="${esc(r.id)}">
+                  <div class="star-picker">
+                    ${[1, 2, 3, 4, 5].map(n => `
+                      <button type="button" class="star-pick-btn ${n <= ui.revEditRating ? 'active' : ''}" data-rev-edit-star="${n}" aria-label="${n} из 5">★</button>
+                    `).join('')}
+                  </div>
+                  <textarea class="textarea" data-rev-edit-ta maxlength="1000" required>${esc(ui.revEditText)}</textarea>
+                  <div class="row-wrap" style="gap:6px">
+                    <button type="submit" class="btn btn-primary btn-sm">Сохранить</button>
+                    <button type="button" class="btn btn-sm" data-rev-edit-cancel>Отмена</button>
+                  </div>
+                </form>
+              ` : `<div class="review-text">${esc(r.text)}</div>`}
             </div>
           `;
         }).join('')}
@@ -3284,15 +3880,46 @@
   }
 
   function bindReviewDeletes(container) {
+    const items = Store.getReviews ? Store.getReviews() : [];
     $$('[data-rev-del]', container).forEach(btn => btn.onclick = async () => {
       const id = btn.dataset.revDel;
       if (!confirm('Удалить этот отзыв?')) return;
       const res = await Store.deleteReview(id);
       if (!res.ok) toast(res.error, 4500);
       else {
+        if (ui.revEditingId === id) ui.revEditingId = null;
         toast('Отзыв удалён');
         updateReviewsDom();
       }
+    });
+    $$('[data-rev-edit]', container).forEach(btn => btn.onclick = () => {
+      const target = items.find(r => r.id === btn.dataset.revEdit);
+      if (!target) return;
+      ui.revEditingId = target.id;
+      ui.revEditRating = target.rating;
+      ui.revEditText = target.text;
+      updateReviewsDom();
+    });
+    $$('[data-rev-edit-cancel]', container).forEach(btn => btn.onclick = () => {
+      ui.revEditingId = null;
+      updateReviewsDom();
+    });
+    $$('[data-rev-edit-star]', container).forEach(btn => btn.onclick = () => {
+      ui.revEditRating = Number(btn.dataset.revEditStar);
+      $$('[data-rev-edit-star]', container).forEach(b => b.classList.toggle('active', Number(b.dataset.revEditStar) <= ui.revEditRating));
+    });
+    $$('[data-rev-edit-ta]', container).forEach(ta => ta.oninput = () => { ui.revEditText = ta.value; });
+    $$('[data-rev-edit-form]', container).forEach(form => form.onsubmit = async e => {
+      e.preventDefault();
+      const id = form.dataset.revEditForm;
+      const subBtn = form.querySelector('button[type="submit"]');
+      if (subBtn) { subBtn.disabled = true; subBtn.textContent = 'Сохраняем…'; }
+      const res = await Store.updateReview(id, ui.revEditRating, ui.revEditText);
+      if (subBtn) { subBtn.disabled = false; subBtn.textContent = 'Сохранить'; }
+      if (!res.ok) { toast(res.error, 4500); return; }
+      ui.revEditingId = null;
+      toast('Отзыв обновлён');
+      updateReviewsDom();
     });
   }
 
@@ -3425,6 +4052,50 @@
           <div class="card stat-card"><span class="stat-label">Всего сдано билетов</span><span class="stat-value">${totalExams}</span></div>
           <div class="card stat-card"><span class="stat-label">Лучшая готовность</span><span class="stat-value">${bestReady}%</span></div>
         </div>
+
+        ${allUsers.length ? (() => {
+          const students = allUsers.filter(u => u.role !== 'admin');
+          const pool = students.length ? students : allUsers;
+          const stats = THEORY_DATA.map(t => {
+            let sum = 0, cov = 0;
+            pool.forEach(u => {
+              const s = Store.computeTopicScoreFor(u.data, t.id);
+              if (s.pct !== null) { sum += s.pct; cov++; }
+            });
+            const avg = cov > 0 ? Math.round(sum / cov) : null;
+            const st = avg === null ? 'none' : (avg >= 75 ? 'good' : avg >= 45 ? 'mid' : 'weak');
+            return { t, avg, cov, total: pool.length, st };
+          });
+          const withData = stats.filter(x => x.cov > 0).sort((a, b) => a.avg - b.avg || a.cov - b.cov);
+          const top3 = (withData.length ? withData : stats.slice()).slice(0, 3);
+          return `
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Слабые места группы (средний % по Q1–Q21, Q23)</h3>
+                  <p class="card-subtitle">Аналитика по ${pool.length} ${students.length ? 'ученикам' : 'аккаунтам'} — сразу видно, какие билеты даются группе тяжелее всего</p>
+                </div>
+              </div>
+              <div class="group-top3 mb-12">
+                ${top3.map((x, idx) => `
+                  <div class="group-top3-item">
+                    <strong>#${idx + 1} · Q${x.t.id}: ${esc(x.t.title)}</strong>
+                    <span>${x.avg !== null ? `Средний балл: ${x.avg}% (прошли ${x.cov}/${x.total})` : `Ещё никто не проверил (0/${x.total})`}</span>
+                  </div>
+                `).join('')}
+              </div>
+              <div class="heatmap compact">
+                ${stats.map(x => `
+                  <div class="heat-tile state-${x.st}" title="Q${x.t.id}: ${esc(x.t.title)} — ${x.avg !== null ? `средний ${x.avg}%, прошли ${x.cov}/${x.total}` : 'нет ответов'}">
+                    <span class="ht-id">Q${x.t.id}</span>
+                    <span class="ht-val">${x.avg !== null ? x.avg + '%' : '—'}</span>
+                    <span class="text-sm" style="font-size:10px; opacity:.75">${x.cov}/${x.total}</span>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          `;
+        })() : ''}
 
         <div class="card">
           <div class="card-header">
@@ -3773,7 +4444,22 @@
     }
     if (Store.onChatChange) {
       Store.onChatChange(() => {
-        if (currentView === 'chat') updateChatListDom(false);
+        if (currentView === 'chat') {
+          updateChatListDom(false);
+          if (Store.markChatSeen) Store.markChatSeen();
+        }
+        updateChatUnreadBadge();
+      });
+    }
+    if (Store.onChatMetaChange) {
+      Store.onChatMetaChange(() => {
+        if (currentView === 'chat') updateChatHeaderMetaDom();
+        updateChatUnreadBadge();
+      });
+    }
+    if (Store.onDailyChange) {
+      Store.onDailyChange(() => {
+        if (currentView === 'dashboard') render();
       });
     }
     if (Store.onFeedbackChange) {
@@ -3801,7 +4487,7 @@
     const shell = $('#appShell');
     gate.hidden = false;
     shell.hidden = true;
-    gate.innerHTML = `<div class="auth-card" style="text-align:center"><h2 style="margin:0 0 8px">Сетевой Экзамен</h2><p class="text-soft" style="margin:0">Подключение к облачной базе Supabase…</p></div>`;
+    gate.innerHTML = `<div class="auth-card" style="text-align:center"><img src="icons/icon-192.png?v=14" alt="" class="brand-logo-img" style="width:52px;height:52px;margin:0 auto 12px" /><h2 style="margin:0 0 8px">Сетевой Экзамен</h2><p class="text-soft" style="margin:0">Подключение к облачной базе Supabase…</p></div>`;
 
     try {
       const initRes = await Store.init();
@@ -3891,6 +4577,10 @@
 
     initCliLab('cli-ssh');
     rebuildFcList(false);
+    if (Store.isAuthenticated()) {
+      startOnlineHeartbeat();
+      if (Store.refreshDailyChallenge) Store.refreshDailyChallenge().catch(() => {});
+    }
     render();
   }
 
