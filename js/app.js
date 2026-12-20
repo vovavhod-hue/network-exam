@@ -154,6 +154,8 @@
     authError: '',
     adminSearch: '',
     adminExpandedKey: null,
+    adminSelectedTopicId: null,
+    adminTopicShowEssence: false,
     fbFilter: 'all',
     fbModalOpen: false,
     fbDraftCat: 'question',
@@ -551,6 +553,8 @@
     resetPracticeFormState();
     ui.exam = null;
     ui.adminExpandedKey = null;
+    ui.adminSelectedTopicId = null;
+    ui.adminTopicShowEssence = false;
     ui.adminSearch = '';
     ui.fbFilter = 'all';
     ui.fbDraftMsg = '';
@@ -4731,6 +4735,76 @@
     ].filter(b => b.unlocked);
   }
 
+  function renderTopicAnswerViewerHtml(cfg) {
+    const tObj = THEORY_DATA.find(x => x.id === Number(cfg.topicId));
+    if (!tObj) return '';
+    const ratingLabels = { weak: 'Слабо', mid: 'Средне', good: 'Уверенно' };
+    const statusChip = cfg.status === 'good' ? '<span class="chip green">Уверенно</span>'
+      : cfg.status === 'mid' ? '<span class="chip amber">Средне</span>'
+      : cfg.status === 'weak' ? '<span class="chip red">Слабо</span>'
+      : '<span class="chip">Не начато</span>';
+    const rawAns = typeof cfg.answer === 'string' ? cfg.answer : '';
+    const hasText = rawAns.trim().length > 0;
+    const essenceHtml = (cfg.showEssence && cfg.canViewAnswers && hasText && window.AnswerGrader)
+      ? renderEssencePanelHtml(AnswerGrader.gradeOpenAnswer(tObj.id, rawAns), { showNote: false })
+      : '';
+
+    return `
+      <div class="topic-answer-card">
+        <div class="topic-answer-head">
+          <div style="min-width:0; flex:1">
+            <div class="row-wrap" style="gap:6px">
+              <strong style="font-size:14.5px">Q${tObj.id}: ${esc(tObj.title)}</strong>
+              ${statusChip}
+              ${cfg.pct !== null && cfg.pct !== undefined ? `<span class="chip blue">${cfg.pct}%</span>` : ''}
+            </div>
+            <div class="row-wrap text-sm text-soft mt-4" style="gap:8px">
+              ${cfg.openAttempts > 0 ? `<span>Суть: <b>${cfg.openPct ?? '—'}%</b> (лучш. ${cfg.openBest ?? '—'}%, попыток: ${cfg.openAttempts})</span>` : '<span>Письменных проверок: 0</span>'}
+              ${cfg.selfRating ? `<span>· Самооценка: <b>${ratingLabels[cfg.selfRating] || cfg.selfRating}</b></span>` : ''}
+              ${cfg.quizTotal > 0 ? `<span>· Разминка: <b>${cfg.quizCorrect}/${cfg.quizTotal}</b></span>` : ''}
+            </div>
+          </div>
+          <div class="row-wrap" style="gap:5px">
+            <button type="button" class="btn btn-sm" data-tav-prev="${esc(cfg.scope)}" title="Предыдущий вопрос">←</button>
+            <button type="button" class="btn btn-sm" data-tav-next="${esc(cfg.scope)}" title="Следующий вопрос">→</button>
+            <button type="button" class="btn btn-sm" data-tav-close="${esc(cfg.scope)}" aria-label="Закрыть">✕</button>
+          </div>
+        </div>
+
+        ${cfg.canViewAnswers ? (
+          hasText ? `
+            <div>
+              <div class="row-wrap mb-8" style="justify-content:space-between">
+                <span class="text-sm text-soft"><b>Данный ответ</b> (слов: ${countWords(rawAns)}):</span>
+                <div class="row-wrap" style="gap:6px">
+                  <button type="button" class="btn btn-sm" data-tav-essence="${esc(cfg.scope)}">${cfg.showEssence ? 'Скрыть разбор сути' : 'Разобрать суть'}</button>
+                  ${cfg.isMe ? `<button type="button" class="btn btn-sm btn-primary" data-tav-open-own="${tObj.id}">Открыть в билетах</button>` : ''}
+                </div>
+              </div>
+              <div class="topic-answer-text">${esc(rawAns)}</div>
+              ${essenceHtml}
+            </div>
+          ` : `
+            <div class="empty-state" style="padding:14px">
+              ${cfg.openAttempts > 0 ? 'Оценка сохранена, но текстовый ответ пуст (возможно, пользователь очистил поле).' : 'Пользователь ещё не записывал ответ на этот вопрос.'}
+              ${cfg.isMe ? `<div class="mt-8"><button type="button" class="btn btn-sm btn-primary" data-tav-open-own="${tObj.id}">Ответить на Q${tObj.id}</button></div>` : ''}
+            </div>
+          `
+        ) : `
+          <div class="result-box info text-sm">
+            ${cfg.hasAnswer ? '🔒 Пользователь написал ответ на этот вопрос. Текст ответа виден владельцу профиля и администратору.' : 'Пользователь ещё не записывал текстовый ответ на этот вопрос.'}
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function stepTopicId(curId, dir) {
+    const idx = THEORY_DATA.findIndex(t => t.id === Number(curId));
+    if (idx === -1) return THEORY_DATA[0].id;
+    return THEORY_DATA[(idx + dir + THEORY_DATA.length) % THEORY_DATA.length].id;
+  }
+
   async function openPublicProfileModal(userId) {
     if (!userId || !Store.fetchPublicProfile) return;
     const modal = $('#publicProfileModal');
@@ -4765,91 +4839,137 @@
     const tier = Store.getDuelRankTier ? Store.getDuelRankTier(p.duels.rating) : { icon: '🥈', label: 'Серебро', color: '#64748b' };
     const badges = computeProfileBadgesFromPublic(p);
     const dTotal = p.duels.wins + p.duels.losses + p.duels.draws;
+    let selectedTopicId = null;
+    let showEssence = false;
 
-    body.innerHTML = `
-      <div class="stack-16">
-        <div class="pub-profile-hero">
-          <div class="pub-profile-id">
-            <div class="dm-avatar-wrap">
-              ${renderAvatarHtml(name, p.avatarUrl, `lg ${p.isAdmin ? 'admin' : ''}`)}
-              ${p.isOnline ? '<span class="dm-online-dot" title="Онлайн"></span>' : ''}
-            </div>
-            <div>
-              <div class="row-wrap" style="gap:6px">
-                <h3>${esc(name)}</h3>
-                ${p.isAdmin ? '<span class="chip amber">Админ</span>' : ''}
-                ${p.isMe ? '<span class="chip blue">Вы</span>' : ''}
-                ${p.isOnline ? '<span class="chip green">Онлайн</span>' : ''}
+    const renderModalContent = () => {
+      const selTopic = selectedTopicId !== null ? (p.topics || []).find(t => t.id === selectedTopicId) : null;
+      body.innerHTML = `
+        <div class="stack-16">
+          <div class="pub-profile-hero">
+            <div class="pub-profile-id">
+              <div class="dm-avatar-wrap">
+                ${renderAvatarHtml(name, p.avatarUrl, `lg ${p.isAdmin ? 'admin' : ''}`)}
+                ${p.isOnline ? '<span class="dm-online-dot" title="Онлайн"></span>' : ''}
               </div>
-              <div class="text-sm text-soft">
-                На сайте с ${esc(fmtDate(p.createdAt))}${p.lbRank ? ` · #${p.lbRank} в общем рейтинге` : ''}
+              <div>
+                <div class="row-wrap" style="gap:6px">
+                  <h3>${esc(name)}</h3>
+                  ${p.isAdmin ? '<span class="chip amber">Админ</span>' : ''}
+                  ${p.isMe ? '<span class="chip blue">Вы</span>' : ''}
+                  ${p.isOnline ? '<span class="chip green">Онлайн</span>' : ''}
+                </div>
+                <div class="text-sm text-soft">
+                  На сайте с ${esc(fmtDate(p.createdAt))}${p.lbRank ? ` · #${p.lbRank} в общем рейтинге` : ''}
+                </div>
               </div>
             </div>
-          </div>
-          <div class="row-wrap" style="gap:8px">
-            ${p.isMe ? `
-              <button type="button" class="btn btn-primary btn-sm" id="pubProfOpenMine">Мой профиль</button>
-            ` : `
-              <button type="button" class="btn btn-primary btn-sm" id="pubProfSendDm">✉️ Написать в ЛС</button>
-              <button type="button" class="btn btn-sm" id="pubProfChallenge">⚔️ Вызов в дуэль</button>
-            `}
-          </div>
-        </div>
-
-        <div class="pub-stat-grid">
-          <div class="pub-stat-box"><strong>${p.overall}%</strong><span>Готовность</span></div>
-          <div class="pub-stat-box"><strong>${p.covered}/22</strong><span>Билеты</span></div>
-          <div class="pub-stat-box"><strong>${p.practicalSolved}/6</strong><span>Задачи PDF</span></div>
-          <div class="pub-stat-box"><strong>${p.cliSolved}/7</strong><span>CLI-лабы</span></div>
-          <div class="pub-stat-box"><strong>${p.bugsSolved}/10</strong><span>Баги Cisco</span></div>
-          <div class="pub-stat-box"><strong>${p.fcKnown}/49</strong><span>Карточки</span></div>
-          <div class="pub-stat-box"><strong>${p.examsCount}${p.bestExamPct !== null ? ` (${p.bestExamPct}%)` : ''}</strong><span>Билеты 2+1</span></div>
-          <div class="pub-stat-box"><strong>${p.blitzCount}</strong><span>Блиц IP/CIDR</span></div>
-        </div>
-
-        <div class="card" style="padding:12px 14px; background:var(--surface-2)">
-          <div class="row-wrap" style="justify-content:space-between">
-            <div>
-              <strong>${tier.icon} Дуэльный рейтинг: <span class="mono" style="color:${tier.color}">${p.duels.rating} Elo</span></strong>
-              <div class="text-sm text-soft">${esc(tier.label)} · Побед: ${p.duels.wins} · Пораж.: ${p.duels.losses} · Ничьих: ${p.duels.draws}${dTotal ? ` · Серия: ${p.duels.streak} · Пик: ${p.duels.peakRating}` : ''}</div>
+            <div class="row-wrap" style="gap:8px">
+              ${p.isMe ? `
+                <button type="button" class="btn btn-primary btn-sm" id="pubProfOpenMine">Мой профиль</button>
+              ` : `
+                <button type="button" class="btn btn-primary btn-sm" id="pubProfSendDm">✉️ Написать в ЛС</button>
+                <button type="button" class="btn btn-sm" id="pubProfChallenge">⚔️ Вызов в дуэль</button>
+              `}
             </div>
-            <span class="chip">Отзывов: ${p.reviewsCount}</span>
           </div>
-        </div>
 
-        ${badges.length ? `
+          <div class="pub-stat-grid">
+            <div class="pub-stat-box"><strong>${p.overall}%</strong><span>Готовность</span></div>
+            <div class="pub-stat-box"><strong>${p.covered}/22</strong><span>Билеты</span></div>
+            <div class="pub-stat-box"><strong>${p.practicalSolved}/6</strong><span>Задачи PDF</span></div>
+            <div class="pub-stat-box"><strong>${p.cliSolved}/7</strong><span>CLI-лабы</span></div>
+            <div class="pub-stat-box"><strong>${p.bugsSolved}/10</strong><span>Баги Cisco</span></div>
+            <div class="pub-stat-box"><strong>${p.fcKnown}/49</strong><span>Карточки</span></div>
+            <div class="pub-stat-box"><strong>${p.examsCount}${p.bestExamPct !== null ? ` (${p.bestExamPct}%)` : ''}</strong><span>Билеты 2+1</span></div>
+            <div class="pub-stat-box"><strong>${p.blitzCount}</strong><span>Блиц IP/CIDR</span></div>
+          </div>
+
+          <div class="card" style="padding:12px 14px; background:var(--surface-2)">
+            <div class="row-wrap" style="justify-content:space-between">
+              <div>
+                <strong>${tier.icon} Дуэльный рейтинг: <span class="mono" style="color:${tier.color}">${p.duels.rating} Elo</span></strong>
+                <div class="text-sm text-soft">${esc(tier.label)} · Побед: ${p.duels.wins} · Пораж.: ${p.duels.losses} · Ничьих: ${p.duels.draws}${dTotal ? ` · Серия: ${p.duels.streak} · Пик: ${p.duels.peakRating}` : ''}</div>
+              </div>
+              <span class="chip">Отзывов: ${p.reviewsCount}</span>
+            </div>
+          </div>
+
+          ${badges.length ? `
+            <div>
+              <div class="text-sm text-soft mb-8"><b>Полученные значки (${badges.length}/9):</b></div>
+              <div class="pub-ach-row">
+                ${badges.map(b => `<span class="pub-ach-chip">${b.icon} ${esc(b.title)}</span>`).join('')}
+              </div>
+            </div>
+          ` : ''}
+
           <div>
-            <div class="text-sm text-soft mb-8"><b>Полученные значки (${badges.length}/9):</b></div>
-            <div class="pub-ach-row">
-              ${badges.map(b => `<span class="pub-ach-chip">${b.icon} ${esc(b.title)}</span>`).join('')}
+            <div class="text-sm text-soft mb-8"><b>Карта знаний Q1–Q21, Q23</b> — нажмите на любой вопрос, чтобы посмотреть ${p.canViewAnswers ? 'данный ответ и оценку' : 'статистику'}:</div>
+            <div class="heatmap compact">
+              ${(p.topics || []).map(t => `
+                <button type="button" class="heat-tile clickable state-${esc(t.status || 'none')} ${selectedTopicId === t.id ? 'selected' : ''}" data-pub-topic="${t.id}" title="Q${t.id}: ${t.pct !== null && t.pct !== undefined ? t.pct + '%' : 'не начато'}">
+                  ${t.hasAnswer ? '<span class="ht-ans-dot" title="Есть записанный ответ"></span>' : ''}
+                  <span class="ht-id">Q${t.id}</span>
+                  <span class="ht-val">${t.pct !== null && t.pct !== undefined ? t.pct + '%' : '—'}</span>
+                </button>
+              `).join('')}
             </div>
-          </div>
-        ` : ''}
-
-        <div>
-          <div class="text-sm text-soft mb-8"><b>Карта знаний Q1–Q21, Q23 (без личных конспектов):</b></div>
-          <div class="heatmap compact">
-            ${(p.topics || []).map(t => `<div class="heat-tile state-${esc(t.status || 'none')}" title="Q${t.id}: ${t.pct !== null && t.pct !== undefined ? t.pct + '%' : 'не начато'}"><span class="ht-id">Q${t.id}</span><span class="ht-val">${t.pct !== null && t.pct !== undefined ? t.pct + '%' : '—'}</span></div>`).join('')}
+            ${selTopic ? renderTopicAnswerViewerHtml({
+              scope: 'pub',
+              topicId: selTopic.id,
+              status: selTopic.status,
+              pct: selTopic.pct,
+              openPct: selTopic.openPct,
+              openBest: selTopic.openBest,
+              openAttempts: selTopic.openAttempts,
+              quizCorrect: selTopic.quizCorrect,
+              quizTotal: selTopic.quizTotal,
+              selfRating: selTopic.selfRating,
+              hasAnswer: selTopic.hasAnswer,
+              answer: selTopic.answer,
+              canViewAnswers: p.canViewAnswers,
+              isMe: p.isMe,
+              showEssence
+            }) : ''}
           </div>
         </div>
-      </div>
-    `;
+      `;
 
-    if ($('#pubProfOpenMine')) $('#pubProfOpenMine').onclick = () => { closePublicProfileModal(); navigate('profile'); };
-    if ($('#pubProfSendDm')) $('#pubProfSendDm').onclick = () => openDmWithUser(p.userId);
-    if ($('#pubProfChallenge')) $('#pubProfChallenge').onclick = async () => {
-      const b = $('#pubProfChallenge');
-      b.disabled = true; b.textContent = 'Создаём…';
-      const dr = await Store.createDuel('mix', true);
-      if (!dr.ok) { b.disabled = false; b.textContent = '⚔️ Вызов в дуэль'; toast(dr.error, 4500); return; }
-      const code = dr.duel.roomCode;
-      await Store.sendDm(p.userId, `⚔️ Вызываю тебя на дуэль! Код приватной комнаты: ${code} (раздел «Дуэли» → «Войти по коду»).`);
-      ui.activeDuel = dr.duel;
-      resetDuelArenaState();
-      closePublicProfileModal();
-      toast(`Приглашение отправлено в ЛС! Код: ${code}`);
-      navigate('duels');
+      if ($('#pubProfOpenMine')) $('#pubProfOpenMine').onclick = () => { closePublicProfileModal(); navigate('profile'); };
+      if ($('#pubProfSendDm')) $('#pubProfSendDm').onclick = () => openDmWithUser(p.userId);
+      if ($('#pubProfChallenge')) $('#pubProfChallenge').onclick = async () => {
+        const b = $('#pubProfChallenge');
+        b.disabled = true; b.textContent = 'Создаём…';
+        const dr = await Store.createDuel('mix', true);
+        if (!dr.ok) { b.disabled = false; b.textContent = '⚔️ Вызов в дуэль'; toast(dr.error, 4500); return; }
+        const code = dr.duel.roomCode;
+        await Store.sendDm(p.userId, `⚔️ Вызываю тебя на дуэль! Код приватной комнаты: ${code} (раздел «Дуэли» → «Войти по коду»).`);
+        ui.activeDuel = dr.duel;
+        resetDuelArenaState();
+        closePublicProfileModal();
+        toast(`Приглашение отправлено в ЛС! Код: ${code}`);
+        navigate('duels');
+      };
+      $$('[data-pub-topic]', body).forEach(btn => btn.onclick = () => {
+        const tid = Number(btn.dataset.pubTopic);
+        selectedTopicId = selectedTopicId === tid ? null : tid;
+        showEssence = false;
+        renderModalContent();
+      });
+      const prevBtn = $('[data-tav-prev="pub"]', body);
+      if (prevBtn) prevBtn.onclick = () => { selectedTopicId = stepTopicId(selectedTopicId, -1); showEssence = false; renderModalContent(); };
+      const nextBtn = $('[data-tav-next="pub"]', body);
+      if (nextBtn) nextBtn.onclick = () => { selectedTopicId = stepTopicId(selectedTopicId, 1); showEssence = false; renderModalContent(); };
+      const clsBtn = $('[data-tav-close="pub"]', body);
+      if (clsBtn) clsBtn.onclick = () => { selectedTopicId = null; showEssence = false; renderModalContent(); };
+      const essBtn = $('[data-tav-essence="pub"]', body);
+      if (essBtn) essBtn.onclick = () => { showEssence = !showEssence; renderModalContent(); };
+      const ownBtn = $('[data-tav-open-own]', body);
+      if (ownBtn) ownBtn.onclick = () => { closePublicProfileModal(); openTheoryTopic(Number(ownBtn.dataset.tavOpenOwn)); };
     };
+
+    renderModalContent();
   }
 
   function renderDmMessagesInnerHtml(peerId) {
@@ -5447,13 +5567,38 @@
                 <strong>Профиль: ${esc(expanded.displayName)} (${expanded.readiness.overall}%)</strong>
                 <span class="text-sm text-soft">Создан: ${esc(fmtDate(expanded.createdAt))} · Карточки: ${expanded.readiness.fcKnown}/${expanded.readiness.totalFc} · Случайных задач: ${expanded.data.randomPracticalCount || 0}</span>
               </div>
-              <div class="text-sm text-soft mb-8">Карта знаний Q1–Q21, Q23:</div>
+              <div class="text-sm text-soft mb-8">Карта знаний Q1–Q21, Q23 — нажмите на любой вопрос, чтобы посмотреть ответ пользователя:</div>
               <div class="heatmap compact mb-12">
                 ${THEORY_DATA.map(t => {
                   const s = Store.computeTopicScoreFor(expanded.data, t.id);
-                  return `<div class="heat-tile state-${s.status}" title="Q${t.id}: ${esc(t.title)}"><span class="ht-id">Q${t.id}</span><span class="ht-val">${s.pct !== null ? s.pct + '%' : '—'}</span></div>`;
+                  const hasNote = !!(expanded.data.notes && typeof expanded.data.notes[t.id] === 'string' && expanded.data.notes[t.id].trim().length > 0);
+                  return `<button type="button" class="heat-tile clickable state-${s.status} ${ui.adminSelectedTopicId === t.id ? 'selected' : ''}" data-adm-topic="${t.id}" title="Q${t.id}: ${esc(t.title)}">${hasNote ? '<span class="ht-ans-dot" title="Есть записанный ответ"></span>' : ''}<span class="ht-id">Q${t.id}</span><span class="ht-val">${s.pct !== null ? s.pct + '%' : '—'}</span></button>`;
                 }).join('')}
               </div>
+              ${ui.adminSelectedTopicId !== null ? (() => {
+                const tid = Number(ui.adminSelectedTopicId);
+                const s = Store.computeTopicScoreFor(expanded.data, tid);
+                const os = (expanded.data.openStats && expanded.data.openStats[tid]) || {};
+                const qs = (expanded.data.quizStats && expanded.data.quizStats[tid]) || {};
+                const noteText = (expanded.data.notes && typeof expanded.data.notes[tid] === 'string') ? expanded.data.notes[tid] : '';
+                return renderTopicAnswerViewerHtml({
+                  scope: 'adm',
+                  topicId: tid,
+                  status: s.status,
+                  pct: s.pct,
+                  openPct: os.attempts > 0 ? os.lastPct : null,
+                  openBest: os.attempts > 0 ? os.bestPct : null,
+                  openAttempts: os.attempts || 0,
+                  quizCorrect: qs.correct || 0,
+                  quizTotal: qs.total || 0,
+                  selfRating: (expanded.data.selfRatings && expanded.data.selfRatings[tid]) || null,
+                  hasAnswer: noteText.trim().length > 0,
+                  answer: noteText,
+                  canViewAnswers: true,
+                  isMe: false,
+                  showEssence: ui.adminTopicShowEssence
+                });
+              })() : ''}
               <div class="text-sm text-soft mb-8">Практические задачи:</div>
               <div class="heatmap compact mb-12">
                 ${PRACTICAL_DATA.problems.map(p => {
@@ -5639,8 +5784,24 @@
     $$('[data-adm-view]', root).forEach(b => b.onclick = () => {
       const k = b.dataset.admView;
       ui.adminExpandedKey = ui.adminExpandedKey === k ? null : k;
+      ui.adminSelectedTopicId = null;
+      ui.adminTopicShowEssence = false;
       render();
     });
+    $$('[data-adm-topic]', root).forEach(b => b.onclick = () => {
+      const tid = Number(b.dataset.admTopic);
+      ui.adminSelectedTopicId = ui.adminSelectedTopicId === tid ? null : tid;
+      ui.adminTopicShowEssence = false;
+      render();
+    });
+    const admPrev = $('[data-tav-prev="adm"]', root);
+    if (admPrev) admPrev.onclick = () => { ui.adminSelectedTopicId = stepTopicId(ui.adminSelectedTopicId, -1); ui.adminTopicShowEssence = false; render(); };
+    const admNext = $('[data-tav-next="adm"]', root);
+    if (admNext) admNext.onclick = () => { ui.adminSelectedTopicId = stepTopicId(ui.adminSelectedTopicId, 1); ui.adminTopicShowEssence = false; render(); };
+    const admCls = $('[data-tav-close="adm"]', root);
+    if (admCls) admCls.onclick = () => { ui.adminSelectedTopicId = null; ui.adminTopicShowEssence = false; render(); };
+    const admEss = $('[data-tav-essence="adm"]', root);
+    if (admEss) admEss.onclick = () => { ui.adminTopicShowEssence = !ui.adminTopicShowEssence; render(); };
     $$('[data-adm-pass]', root).forEach(b => b.onclick = async () => {
       const k = b.dataset.admPass;
       const target = allUsers.find(x => x.key === k);

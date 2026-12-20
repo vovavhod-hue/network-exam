@@ -1,6 +1,6 @@
 // Минимальный Service Worker для PWA («Установить на телефон»).
 // Network-first для статики, НИКОГДА не кэшируем запросы к Supabase / Yandex Cloud прокси!
-const CACHE_NAME = 'net-exam-pwa-v16';
+const CACHE_NAME = 'net-exam-pwa-v17';
 const CORE_ASSETS = [
   './',
   './index.html',

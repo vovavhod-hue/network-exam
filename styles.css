@@ -4189,3 +4189,64 @@ html, body {
     height: 136px;
   }
 }
+
+/* ===== v17: Inspectable Profile Topic Answers ===== */
+.heat-tile.clickable {
+  cursor: pointer;
+  position: relative;
+  font: inherit;
+  transition: transform 0.1s, box-shadow 0.12s, border-color 0.12s;
+}
+
+.heat-tile.clickable:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.12);
+}
+
+.heat-tile.selected {
+  outline: 2.5px solid var(--primary);
+  outline-offset: 1px;
+  transform: translateY(-1px);
+}
+
+.heat-tile .ht-ans-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+}
+
+.topic-answer-card {
+  margin-top: 12px;
+  padding: 13px 14px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--primary-border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.topic-answer-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.topic-answer-text {
+  padding: 11px 13px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13.5px;
+  line-height: 1.55;
+  max-height: 300px;
+  overflow-y: auto;
+}

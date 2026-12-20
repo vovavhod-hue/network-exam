@@ -2577,6 +2577,7 @@
         avatarUrl: sanitizeAvatarUrl(p.avatar_url),
         isAdmin: !!p.is_admin,
         isMe: !!p.is_me,
+        canViewAnswers: !!p.can_view_answers,
         createdAt: p.created_at || null,
         lastSeenAt: p.last_seen_at || null,
         isOnline: !!p.is_online,
@@ -2595,7 +2596,19 @@
         randomPracticalCount: Number(p.random_practical_count) || 0,
         reviewsCount: Number(p.reviews_count) || 0,
         lbRank: p.lb_rank ? Number(p.lb_rank) : null,
-        topics: Array.isArray(p.topics) ? p.topics : [],
+        topics: Array.isArray(p.topics) ? p.topics.map(t => ({
+          id: Number(t.id),
+          pct: t.pct === null || t.pct === undefined ? null : Number(t.pct),
+          status: t.status || 'none',
+          openPct: t.open_pct === null || t.open_pct === undefined ? null : Number(t.open_pct),
+          openBest: t.open_best === null || t.open_best === undefined ? null : Number(t.open_best),
+          openAttempts: Number(t.open_attempts) || 0,
+          quizCorrect: Number(t.quiz_correct) || 0,
+          quizTotal: Number(t.quiz_total) || 0,
+          selfRating: t.self_rating || null,
+          hasAnswer: !!t.has_answer,
+          answer: typeof t.answer === 'string' ? t.answer : null
+        })) : [],
         duels: {
           rating: Number(d.rating) || 1000,
           peakRating: Number(d.peak_rating) || 1000,
